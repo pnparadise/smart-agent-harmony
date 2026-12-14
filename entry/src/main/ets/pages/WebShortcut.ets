@@ -21,6 +21,7 @@ struct WebShortcut {
   @State private targetUrl: string = currentWebShortcutUrl();
   @State private launchCoverVisible: boolean = true;
   @State private launchIconFileSource: string = '';
+  @State private shortcutVisible: boolean = true;
   private backHandler?: () => boolean;
 
   aboutToAppear(): void {
@@ -28,10 +29,19 @@ struct WebShortcut {
     this.updateLaunchIcon(this.targetUrl);
   }
 
+  onPageHide(): void {
+    this.shortcutVisible = false;
+  }
+
+  onPageShow(): void {
+    this.shortcutVisible = true;
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
       if (this.targetUrl.length > 0) {
         WebBrowserHost({
+          shortcutVisible: this.shortcutVisible,
           initialUrl: this.targetUrl,
           launchInstanceId: this.webControllerId(),
           launchRevision: this.launchRevision,

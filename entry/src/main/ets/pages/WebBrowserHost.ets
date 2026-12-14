@@ -32,6 +32,7 @@ interface BrowserBackHandlerEntry {
 
 @Component
 export struct WebBrowserHost {
+  @Prop shortcutVisible: boolean = true;
   @Prop @Watch('onLaunchTargetChanged') initialUrl: string = DEFAULT_WEB_HOME_URL;
   @Prop @Watch('onLaunchTargetChanged') launchInstanceId: string = '';
   @Prop @Watch('onLaunchTargetChanged') launchRevision: number = 0;
@@ -82,6 +83,7 @@ export struct WebBrowserHost {
           persistBrowserState: true,
           webControllerId: instance.id,
           instanceKind: instance.kind,
+          shortcutVisible: this.shortcutVisible,
           hostActive: instance.id === this.activeInstanceId,
           isHomeInstance: instance.id === WEB_HOME_INSTANCE_ID,
           allowBookmarkHome: instance.id === WEB_HOME_INSTANCE_ID,
