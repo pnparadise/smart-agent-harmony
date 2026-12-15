@@ -1,15 +1,11 @@
-let currentUrl: string = '';
-let currentShortcutId: string = '';
+export const WEB_SHORTCUT_TARGET_KEY = 'webShortcutTarget';
 
-export function setCurrentWebShortcut(url: string, shortcutId: string): void {
-  currentUrl = url;
-  currentShortcutId = shortcutId;
-}
+export class WebShortcutTarget {
+  url: string;
+  id: string;
 
-export function currentWebShortcutUrl(): string {
-  return currentUrl;
-}
-
-export function currentWebShortcutId(): string {
-  return currentShortcutId;
+  constructor(url: string = '', id: string = '') {
+    this.url = url;
+    this.id = id;
+  }
 }

@@ -1,3 +1,4 @@
+import { WebShortcutTarget } from '../entryability/WebShortcutState';
 import { common, Want } from '@kit.AbilityKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -33,9 +34,7 @@ interface BrowserBackHandlerEntry {
 @Component
 export struct WebBrowserHost {
   @Prop shortcutVisible: boolean = true;
-  @Prop @Watch('onLaunchTargetChanged') initialUrl: string = DEFAULT_WEB_HOME_URL;
-  @Prop @Watch('onLaunchTargetChanged') launchInstanceId: string = '';
-  @Prop @Watch('onLaunchTargetChanged') launchRevision: number = 0;
+  @Prop @Watch('onLaunchTargetChanged') target: WebShortcutTarget = new WebShortcutTarget();
   onClose: () => void = () => {};
   onFirstContentVisible: () => void = () => {};
   onNavigationFailed: () => void = () => {};
@@ -59,10 +58,10 @@ export struct WebBrowserHost {
   aboutToAppear(): void {
     this.appeared = true;
     const isCustomLaunch = this.isCustomLaunchInstance();
-    const homeUrl = isCustomLaunch ? WEB_BOOKMARKS_HOME_URL : this.normalizeHomeInitialUrl(this.initialUrl);
+    const homeUrl = isCustomLaunch ? WEB_BOOKMARKS_HOME_URL : this.normalizeHomeInitialUrl(this.target.url);
     this.instances = [this.createHomeInstance(homeUrl)];
-    this.activeInstanceId = isCustomLaunch ? this.safeFileSegment(this.launchInstanceId) : WEB_HOME_INSTANCE_ID;
-    this.bookmarkHomeVisible = isCustomLaunch ? false : this.shouldShowLaunchBookmarkHome(this.initialUrl);
+    this.activeInstanceId = isCustomLaunch ? this.safeFileSegment(this.target.id) : WEB_HOME_INSTANCE_ID;
+    this.bookmarkHomeVisible = isCustomLaunch ? false : this.shouldShowLaunchBookmarkHome(this.target.url);
     this.openLaunchInstanceIfNeeded(homeUrl);
     this.loadTabStates();
     this.loadBookmarks();
@@ -241,37 +240,37 @@ export struct WebBrowserHost {
   }
 
   private openLaunchInstanceIfNeeded(homeUrl: string): void {
-    const id = this.safeFileSegment(this.launchInstanceId);
+    const id = this.safeFileSegment(this.target.id);
     if (id.length === 0 || id === WEB_HOME_INSTANCE_ID) {
       return;
     }
-    this.openLaunchInstance(id, this.isBookmarkHomeUrl(this.initialUrl) ? homeUrl : this.normalizeUrl(this.initialUrl));
+    this.openLaunchInstance(id, this.isBookmarkHomeUrl(this.target.url) ? homeUrl : this.normalizeUrl(this.target.url));
   }
 
   private onLaunchTargetChanged(): void {
     if (!this.appeared) {
       return;
     }
-    const id = this.safeFileSegment(this.launchInstanceId);
+    const id = this.safeFileSegment(this.target.id);
     if (id.length === 0) {
       return;
     }
     if (id === WEB_HOME_INSTANCE_ID) {
-      if (this.isBookmarkHomeUrl(this.initialUrl)) {
-        if (this.shouldShowLaunchBookmarkHome(this.initialUrl)) {
+      if (this.isBookmarkHomeUrl(this.target.url)) {
+        if (this.shouldShowLaunchBookmarkHome(this.target.url)) {
           this.openBookmarkHome();
           return;
         }
         this.openHomeInstance();
-        this.updateHomeInitialUrl(this.normalizeHomeInitialUrl(this.initialUrl));
+        this.updateHomeInitialUrl(this.normalizeHomeInitialUrl(this.target.url));
         this.loadTabStates();
         return;
       }
       this.openHomeInstance();
-      this.updateHomeInitialUrl(this.normalizeUrl(this.initialUrl));
+      this.updateHomeInitialUrl(this.normalizeUrl(this.target.url));
       return;
     }
-    const url = this.isBookmarkHomeUrl(this.initialUrl) ? DEFAULT_WEB_HOME_URL : this.normalizeUrl(this.initialUrl);
+    const url = this.isBookmarkHomeUrl(this.target.url) ? DEFAULT_WEB_HOME_URL : this.normalizeUrl(this.target.url);
     this.openLaunchInstance(id, url);
   }
 
@@ -303,7 +302,7 @@ export struct WebBrowserHost {
   }
 
   private isCustomLaunchInstance(): boolean {
-    const id = this.safeFileSegment(this.launchInstanceId);
+    const id = this.safeFileSegment(this.target.id);
     return id.length > 0 && id !== WEB_HOME_INSTANCE_ID;
   }
 

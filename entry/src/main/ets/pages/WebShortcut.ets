@@ -1,32 +1,21 @@
 import { common } from '@kit.AbilityKit';
-import { currentWebShortcutId, currentWebShortcutUrl } from '../entryability/WebShortcutState';
+import { WEB_SHORTCUT_TARGET_KEY, WebShortcutTarget } from '../entryability/WebShortcutState';
 import { PAGE_BACKGROUND } from './PageStyle';
 import { WebBrowserHost } from './WebBrowserHost';
 import { WebShortcutIconService } from './WebShortcutIconService';
 
-const WEB_SHORTCUT_URL_STORAGE_KEY = 'webShortcutInitialUrl';
-const WEB_SHORTCUT_ID_STORAGE_KEY = 'webShortcutId';
-const WEB_SHORTCUT_LAUNCH_REVISION_STORAGE_KEY = 'webShortcutLaunchRevision';
-const WEB_HOME_INSTANCE_ID = 'smart_agent_web_app';
-const WEB_STATIC_BROWSER_SHORTCUT_ID = 'smart_agent_web_static_browser';
-const webShortcutStorage: LocalStorage = new LocalStorage();
-
-@Entry(webShortcutStorage)
+@Entry({ useSharedStorage: true })
 @Component
 struct WebShortcut {
-  @LocalStorageLink(WEB_SHORTCUT_URL_STORAGE_KEY) @Watch('onShortcutTargetChanged') private initialUrl: string = '';
-  @LocalStorageLink(WEB_SHORTCUT_ID_STORAGE_KEY) @Watch('onShortcutTargetChanged') private shortcutId: string = '';
-  @LocalStorageLink(WEB_SHORTCUT_LAUNCH_REVISION_STORAGE_KEY) @Watch('onShortcutTargetChanged')
-  private launchRevision: number = 0;
-  @State private targetUrl: string = currentWebShortcutUrl();
+  @LocalStorageProp(WEB_SHORTCUT_TARGET_KEY) @Watch('onShortcutTargetChanged')
+  private target: WebShortcutTarget = new WebShortcutTarget();
   @State private launchCoverVisible: boolean = true;
   @State private launchIconFileSource: string = '';
   @State private shortcutVisible: boolean = true;
   private backHandler?: () => boolean;
 
   aboutToAppear(): void {
-    this.targetUrl = this.effectiveInitialUrl();
-    this.updateLaunchIcon(this.targetUrl);
+    this.updateLaunchIcon(this.target.url);
   }
 
   onPageHide(): void {
@@ -39,12 +28,10 @@ struct WebShortcut {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      if (this.targetUrl.length > 0) {
+      if (this.target.url.length > 0) {
         WebBrowserHost({
           shortcutVisible: this.shortcutVisible,
-          initialUrl: this.targetUrl,
-          launchInstanceId: this.webControllerId(),
-          launchRevision: this.launchRevision,
+          target: this.target,
           onFirstContentVisible: () => {
             this.launchCoverVisible = false;
           },
@@ -63,7 +50,7 @@ struct WebShortcut {
         });
       }
 
-      if (this.launchCoverVisible || this.targetUrl.length === 0) {
+      if (this.launchCoverVisible || this.target.url.length === 0) {
         WebShortcutLaunchCover({ iconFileSource: this.launchIconFileSource })
           .zIndex(20)
       }
@@ -82,34 +69,7 @@ struct WebShortcut {
   }
 
   private onShortcutTargetChanged(): void {
-    const nextUrl = this.effectiveInitialUrl();
-    if (nextUrl !== this.targetUrl) {
-      this.launchCoverVisible = true;
-      this.updateLaunchIcon(nextUrl);
-    }
-    this.targetUrl = nextUrl;
-    if (nextUrl.length === 0) {
-      return;
-    }
-  }
-
-  private effectiveInitialUrl(): string {
-    if (this.initialUrl.length > 0) {
-      return this.initialUrl;
-    }
-    return currentWebShortcutUrl();
-  }
-
-  private webControllerId(): string {
-    const id = this.shortcutId.length > 0 ? this.shortcutId : currentWebShortcutId();
-    if (this.isStaticBrowserShortcut(id)) {
-      return WEB_HOME_INSTANCE_ID;
-    }
-    return id.length > 0 ? id : 'smart_agent_web_shortcut';
-  }
-
-  private isStaticBrowserShortcut(shortcutId: string): boolean {
-    return shortcutId === WEB_STATIC_BROWSER_SHORTCUT_ID || this.effectiveInitialUrl().trim() === 'about:smart-bookmarks';
+    this.updateLaunchIcon(this.target.url);
   }
 
   private closeShortcut(): void {

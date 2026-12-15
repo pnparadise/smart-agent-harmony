@@ -8,7 +8,6 @@ import {
   hasActiveTunnelSelection,
   isVpnKeepAliveEnabled,
   loadActiveTunnelInfo,
-  loadLastWebShortcutUrl,
   loadVpnKeepAliveSettings,
   loadWebBookmarks,
   loadWebShortcutUrl,
@@ -20,7 +19,7 @@ import { startVpnDataTransferTask } from '../wireguard/VpnBackgroundTask';
 import { syncWebHttpDnsFromDohSettings } from '../wireguard/WebHttpDns';
 import { SmartAgentStrategy } from '../wireguard/SmartAgentStrategy';
 import { activateImmersiveWindow, configureImmersiveWindow } from './ImmersiveWindow';
-import { setCurrentWebShortcut } from './WebShortcutState';
+import { WEB_SHORTCUT_TARGET_KEY, WebShortcutTarget } from './WebShortcutState';
 import { WEB_SHORTCUT_CLOSE_EVENT } from './WebShortcutCloseEvents';
 
 const DOMAIN = 0x0001;
@@ -33,9 +32,6 @@ const VPN_ACTION_NETWORK_LOST = 'networkLost';
 const VPN_RESTORE_COOLDOWN_MS = 5000;
 const WEB_SHORTCUT_URL_KEY = 'webUrl';
 const WEB_SHORTCUT_ID_KEY = 'webShortcutId';
-const WEB_SHORTCUT_URL_STORAGE_KEY = 'webShortcutInitialUrl';
-const WEB_SHORTCUT_ID_STORAGE_KEY = 'webShortcutId';
-const WEB_SHORTCUT_LAUNCH_REVISION_STORAGE_KEY = 'webShortcutLaunchRevision';
 const WEB_SHORTCUT_ID_PREFIX = 'smart_agent_web_';
 const WEB_STATIC_BROWSER_SHORTCUT_ID = 'smart_agent_web_static_browser';
 const WEB_DEFAULT_STACK_ID = 'smart_agent_web_app';
@@ -72,25 +68,8 @@ export default class WebShortcutAbility extends UIAbility {
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     this.windowStage = windowStage;
-    const want = this.pendingWant;
-    if (want === undefined) {
-      this.initializeStorageFromLastShortcut().then(() => {
-        this.loadShortcutContent(windowStage);
-      }).catch((err: BusinessError) => {
-        hilog.warn(DOMAIN, TAG, 'initialize shortcut storage without want failed: %{public}s', this.formatError(err));
-        this.setShortcutStorage('', '');
-        this.loadShortcutContent(windowStage);
-      });
-      return;
-    }
-
-    this.initializeStorage(want).then(() => {
-      this.loadShortcutContent(windowStage);
-    }).catch((err: BusinessError) => {
-      hilog.warn(DOMAIN, TAG, 'initialize shortcut storage failed: %{public}s', this.formatError(err));
-      this.setShortcutStorage('', '');
-      this.loadShortcutContent(windowStage);
-    });
+    this.contentLoaded = false;
+    this.openShortcut();
   }
 
   onNewWant(want: Want, launchParam: AbilityConstant.LaunchParam): void {
@@ -99,9 +78,8 @@ export default class WebShortcutAbility extends UIAbility {
     this.restoreVpnIfNeeded('onNewWant').catch((err: BusinessError) => {
       hilog.warn(DOMAIN, TAG, 'restore vpn on newWant failed: %{public}s', this.formatError(err));
     });
-    this.initializeStorage(want).catch((err: BusinessError) => {
-      hilog.warn(DOMAIN, TAG, 'update shortcut storage failed: %{public}s', this.formatError(err));
-    });
+    this.pendingWant = want;
+    this.openShortcut();
   }
 
   onForeground(): void {
@@ -258,13 +236,16 @@ export default class WebShortcutAbility extends UIAbility {
 
   private loadShortcutContent(windowStage: window.WindowStage): void {
     windowStage.loadContent('pages/WebShortcut', this.storage, (err) => {
+      if (windowStage !== this.windowStage) {
+        return;
+      }
       if (err.code) {
+        this.contentLoaded = false;
         hilog.error(DOMAIN, TAG, 'loadContent failed: %{public}s', JSON.stringify(err));
         return;
       }
       configureImmersiveWindow(windowStage, DOMAIN, TAG);
       this.activateWindow();
-      this.contentLoaded = true;
       hilog.info(DOMAIN, TAG, 'loadContent succeeded');
     });
   }
@@ -275,15 +256,6 @@ export default class WebShortcutAbility extends UIAbility {
       return;
     }
     activateImmersiveWindow(stage, DOMAIN, TAG);
-  }
-
-  private setShortcutStorage(url: string, shortcutId: string): void {
-    this.shortcutId = shortcutId;
-    setCurrentWebShortcut(url, shortcutId);
-    this.launchRevision++;
-    this.storage.setOrCreate(WEB_SHORTCUT_URL_STORAGE_KEY, url);
-    this.storage.setOrCreate(WEB_SHORTCUT_ID_STORAGE_KEY, shortcutId);
-    this.storage.setOrCreate(WEB_SHORTCUT_LAUNCH_REVISION_STORAGE_KEY, this.launchRevision);
   }
 
   private subscribeCloseEvent(): void {
@@ -346,17 +318,36 @@ export default class WebShortcutAbility extends UIAbility {
     });
   }
 
-  private async initializeStorage(want: Want): Promise<void> {
-    const shortcutIdFromWant = this.shortcutIdParameter(want);
-    const url = await this.webUrlFromWant(want, shortcutIdFromWant);
-    const shortcutId = await this.resolveStackShortcutId(url, shortcutIdFromWant);
-    this.setShortcutStorage(url, shortcutId);
+  private openShortcut(): void {
+    const stage = this.windowStage;
+    const want = this.pendingWant;
+    if (stage === undefined || want === undefined) {
+      return;
+    }
+    const revision = ++this.launchRevision;
+    this.resolveTarget(want).catch((err: BusinessError): WebShortcutTarget => {
+      hilog.warn(DOMAIN, TAG, 'resolve shortcut failed: %{public}s', this.formatError(err));
+      return new WebShortcutTarget(WEB_BOOKMARKS_HOME_URL, WEB_DEFAULT_STACK_ID);
+    }).then((target: WebShortcutTarget): void => {
+      if (revision !== this.launchRevision || stage !== this.windowStage) {
+        return;
+      }
+      this.shortcutId = target.id;
+      this.storage.setOrCreate(WEB_SHORTCUT_TARGET_KEY, target);
+      if (!this.contentLoaded) {
+        this.contentLoaded = true;
+        this.loadShortcutContent(stage);
+      }
+    });
   }
 
-  private async initializeStorageFromLastShortcut(): Promise<void> {
-    const url = await loadLastWebShortcutUrl(this.context, true);
-    const shortcutId = await this.resolveStackShortcutId(url, '');
-    this.setShortcutStorage(url, shortcutId);
+  private async resolveTarget(want: Want): Promise<WebShortcutTarget> {
+    const id = this.shortcutIdParameter(want);
+    const url = await this.webUrlFromWant(want, id);
+    if (url.length === 0) {
+      return new WebShortcutTarget(WEB_BOOKMARKS_HOME_URL, WEB_DEFAULT_STACK_ID);
+    }
+    return new WebShortcutTarget(url, await this.resolveStackShortcutId(url, id));
   }
 
   private async webUrlFromWant(want: Want, shortcutId: string): Promise<string> {
@@ -379,12 +370,13 @@ export default class WebShortcutAbility extends UIAbility {
       return shortcutUrl;
     }
 
-    const lastShortcutUrl = await loadLastWebShortcutUrl(this.context, true);
-    if (lastShortcutUrl.length > 0) {
-      hilog.info(DOMAIN, TAG, 'web shortcut url from last saved shortcut');
-      return lastShortcutUrl;
+    if (shortcutId.length > 0) {
+      const bookmarks = await loadWebBookmarks(this.context, true);
+      const bookmark = bookmarks.find((item: WebBookmarkEntry): boolean => item.id === shortcutId);
+      if (bookmark !== undefined) {
+        return bookmark.url.trim();
+      }
     }
-
     hilog.warn(DOMAIN, TAG, 'web shortcut missing url id=%{public}s', shortcutId);
     return '';
   }
@@ -411,13 +403,12 @@ export default class WebShortcutAbility extends UIAbility {
       return WEB_DEFAULT_STACK_ID;
     }
 
-    const bookmarkId = await this.bookmarkIdForUrlOrId(normalizedUrl, requestedId);
-    if (bookmarkId.length > 0) {
-      return bookmarkId;
-    }
-
     if (requestedId.length > 0) {
       return requestedId;
+    }
+    const bookmarkId = await this.bookmarkIdForUrl(normalizedUrl);
+    if (bookmarkId.length > 0) {
+      return bookmarkId;
     }
     if (normalizedUrl.length > 0) {
       return this.shortcutIdFromUrl(normalizedUrl);
@@ -425,8 +416,8 @@ export default class WebShortcutAbility extends UIAbility {
     return '';
   }
 
-  private async bookmarkIdForUrlOrId(url: string, shortcutId: string): Promise<string> {
-    if (url.length === 0 && shortcutId.length === 0) {
+  private async bookmarkIdForUrl(url: string): Promise<string> {
+    if (url.length === 0) {
       return '';
     }
 
@@ -434,9 +425,6 @@ export default class WebShortcutAbility extends UIAbility {
       const bookmarks = await loadWebBookmarks(this.context, true);
       for (let index = 0; index < bookmarks.length; index++) {
         const bookmark: WebBookmarkEntry = bookmarks[index];
-        if (shortcutId.length > 0 && bookmark.id === shortcutId) {
-          return bookmark.id;
-        }
         if (url.length > 0 && bookmark.url.trim() === url) {
           return bookmark.id;
         }
