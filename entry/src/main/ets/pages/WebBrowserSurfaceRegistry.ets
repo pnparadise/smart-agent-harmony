@@ -15,6 +15,10 @@ export interface WebSurfaceEntry {
   visible: boolean;
   scrollY: number;
   pullRefresh: PullRefreshState;
+  renderExited: boolean;
+  renderExitRetryCount: number;
+  lastRenderExitAt: number;
+  needsSurfaceReset: boolean;
 }
 
 export class WebBrowserSurfaceRegistry {
@@ -56,7 +60,11 @@ export class WebBrowserSurfaceRegistry {
       initialized: false,
       visible: false,
       scrollY: 0,
-      pullRefresh: WebPullRefresh.emptyState()
+      pullRefresh: WebPullRefresh.emptyState(),
+      renderExited: false,
+      renderExitRetryCount: 0,
+      lastRenderExitAt: 0,
+      needsSurfaceReset: false
     };
     this.surfaces.push(surface);
     return surface;

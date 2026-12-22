@@ -24,7 +24,11 @@ import {
   TunnelRuntimeStatus,
   VpnKeepAliveSettings
 } from '../wireguard/ConfigStore';
-import { SmartAgentDecision, SmartAgentStrategy } from '../wireguard/SmartAgentStrategy';
+import {
+  SmartAgentDecision,
+  SmartAgentNetworkSnapshot,
+  SmartAgentStrategy
+} from '../wireguard/SmartAgentStrategy';
 import {
   hasIPv4,
   hasIPv6,
@@ -42,12 +46,28 @@ const TAG = 'WgVpnExtension';
 const VPN_INTERFACE = 'vpn-tun';
 const BUNDLE_NAME = 'com.smart.agent';
 const FORCE_HANDSHAKE_DEBOUNCE_MS = 1500;
+const SMART_AGENT_NETWORK_DEBOUNCE_MS = 1000;
 const DATA_TRANSFER_NOTIFICATION_INTERVAL_MS = 5000;
 const RUNTIME_STATUS_PUBLISH_INTERVAL_MS = 3000;
 const NATIVE_TUNNEL_HEALTH_INTERVAL_MS = 250;
 const WANT_ACTION_RESTORE = 'restore';
 const WANT_ACTION_NETWORK_LOST = 'networkLost';
-const DOH_RESOLVE_TIMEOUT_MS = 8000;
+const DOH_CONNECT_TIMEOUT_MS = 3000;
+const DOH_READ_TIMEOUT_MS = 4000;
+const FALLBACK_DOH_CONNECT_TIMEOUT_MS = 2500;
+const FALLBACK_DOH_READ_TIMEOUT_MS = 3500;
+const DNS_RECORD_TYPE_A = 1;
+const DNS_RECORD_TYPE_AAAA = 28;
+const IPV4_DIRECT_DOH_PROVIDERS: string[] = [
+  'https://223.5.5.5/dns-query',
+  'https://[2400:3200::1]/dns-query',
+  'https://1.1.1.1/dns-query'
+];
+const IPV6_DIRECT_DOH_PROVIDERS: string[] = [
+  'https://[2400:3200::1]/dns-query',
+  'https://[2606:4700:4700::1111]/dns-query',
+  'https://223.5.5.5/dns-query'
+];
 
 interface DnsJsonAnswer {
   data?: string;
@@ -56,6 +76,23 @@ interface DnsJsonAnswer {
 
 interface DnsJsonResponse {
   Answer?: DnsJsonAnswer[];
+}
+
+interface DohQueryResult {
+  supported: boolean;
+  transportFailed: boolean;
+  addresses: string[];
+}
+
+interface DohWireHeaders {
+  'Content-Type': string;
+  Accept: string;
+  'Cache-Control': string;
+}
+
+interface DohJsonHeaders {
+  Accept: string;
+  'Cache-Control': string;
 }
 
 interface LoggedVpnConfig extends vpnExtension.VpnConfig {
@@ -74,7 +111,8 @@ interface DesiredVpnState {
 
 export default class WgVpnExtensionAbility extends VpnExtensionAbility {
   private vpnConnection?: vpnExtension.VpnConnection;
-  private netConnection?: connection.NetConnection;
+  private networkObservers: connection.NetConnection[] = [];
+  private knownVpnNetIds: Set<number> = new Set<number>();
   private tunnelHandle: number = 0;
   private activeTunnelId: string = '';
   private activeTunnelName: string = '';
@@ -85,6 +123,10 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
   private dataTransferNotificationTimer: number = -1;
   private runtimeStatusPublishTimer: number = -1;
   private nativeTunnelHealthTimer: number = -1;
+  private pendingNetworkStrategyTimer: number = -1;
+  private pendingNetworkStrategyReason: string = '';
+  private pendingNetworkStrategyNeedsReeval: boolean = false;
+  private lastPhysicalNetworkSignature: string = '';
   private lastNotifiedTxBytes: number = -1;
   private lastNotifiedRxBytes: number = -1;
   private lastLoggedTunReadPackets: number = -1;
@@ -112,13 +154,14 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       return;
     }
     if (this.isRestoreWant(want)) {
-      if (this.restartRequestCount > 0 || this.nativeTunnelRecoveryInFlight) {
+      if (this.restartRequestCount > 0 || this.nativeTunnelRecoveryInFlight || this.networkStrategyInFlight) {
         hilog.info(
           DOMAIN,
           TAG,
-          'skip restore request, recovery pending pendingRestarts=%{public}d nativeRecovery=%{public}s',
+          'skip restore request, recovery pending pendingRestarts=%{public}d nativeRecovery=%{public}s strategyInFlight=%{public}s',
           this.restartRequestCount,
-          String(this.nativeTunnelRecoveryInFlight)
+          String(this.nativeTunnelRecoveryInFlight),
+          String(this.networkStrategyInFlight)
         );
         return;
       }
@@ -144,15 +187,16 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
 
   private recoverVpnNetwork(want: Want): void {
     const lostNetId = this.wantNumber(want, 'lostNetId');
-    if (this.restartRequestCount > 0 || this.nativeTunnelRecoveryInFlight ||
+    if (this.restartRequestCount > 0 || this.nativeTunnelRecoveryInFlight || this.networkStrategyInFlight ||
       (lostNetId >= 0 && lostNetId === this.lastRecoveredLostNetId)) {
       hilog.info(
         DOMAIN,
         TAG,
-        'skip vpn network recovery lostNetId=%{public}d pendingRestarts=%{public}d nativeRecovery=%{public}s',
+        'skip vpn network recovery lostNetId=%{public}d pendingRestarts=%{public}d nativeRecovery=%{public}s strategyInFlight=%{public}s',
         lostNetId,
         this.restartRequestCount,
-        String(this.nativeTunnelRecoveryInFlight)
+        String(this.nativeTunnelRecoveryInFlight),
+        String(this.networkStrategyInFlight)
       );
       return;
     }
@@ -170,7 +214,7 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
 
   onDestroy(): void {
     hilog.info(DOMAIN, TAG, 'WgVpnExtension onDestroy');
-    this.cleanup(false).catch((err: BusinessError) => {
+    this.cleanup(false, true).catch((err: BusinessError) => {
       hilog.warn(DOMAIN, TAG, 'cleanup on destroy failed: %{public}s', this.formatError(err));
     });
   }
@@ -210,6 +254,23 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       this.activeTunnelId,
       effectiveDesiredState.activeInfo.id
     );
+    if (effectiveDesiredState.activeInfo.configText.length === 0) {
+      if (this.tunnelHandle !== 0 || this.vpnConnection !== undefined) {
+        await this.cleanup(false, false);
+      }
+      this.activeTunnelId = '';
+      this.activeTunnelName = '';
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'skip tunnel start, direct or empty active config reason=%{public}s decision=%{public}s',
+        reason,
+        effectiveDesiredState.decisionSummary
+      );
+      this.startNetworkObserver();
+      await this.publishRuntimeStatus(false, false);
+      return;
+    }
     if (this.canReuseRunningTunnel(effectiveDesiredState)) {
       this.activeTunnelId = effectiveDesiredState.activeInfo.id;
       this.activeTunnelName = effectiveDesiredState.activeInfo.name;
@@ -218,7 +279,7 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       return;
     }
     if (cleanupFirst || this.tunnelHandle !== 0 || this.vpnConnection !== undefined) {
-      await this.cleanup(false);
+      await this.cleanup(false, false);
     }
     await this.startWireGuard(effectiveDesiredState);
   }
@@ -277,9 +338,6 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       config.peer.persistentKeepalive
     );
 
-    this.vpnConnection = vpnExtension.createVpnConnection(this.context);
-    hilog.info(DOMAIN, TAG, 'vpn connection created');
-
     const endpointHost = await this.resolveEndpointHost(config.peer.endpointHost);
     hilog.info(
       DOMAIN,
@@ -288,6 +346,9 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       config.peer.endpointHost,
       endpointHost
     );
+
+    this.vpnConnection = vpnExtension.createVpnConnection(this.context);
+    hilog.info(DOMAIN, TAG, 'vpn connection created');
 
     this.tunnelHandle = NativeTunnel.create(config, endpointHost);
     hilog.info(DOMAIN, TAG, 'native tunnel created, handle=%{public}d', this.tunnelHandle);
@@ -321,6 +382,7 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
 
       const tunFd = await this.vpnConnection.create(vpnConfig);
       hilog.info(DOMAIN, TAG, 'vpn tun created, fd=%{public}d', tunFd);
+      this.refreshKnownVpnNetIds();
 
       NativeTunnel.start(this.tunnelHandle, tunFd);
       hilog.info(DOMAIN, TAG, 'WgVpnExtension native tunnel started');
@@ -365,10 +427,15 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
   }
 
   private async resolveDesiredVpnState(): Promise<DesiredVpnState> {
+    const smartAgentEnabled = await loadSmartAgentEnabled(this.context as common.VpnExtensionContext, true);
+    if (smartAgentEnabled) {
+      const decision = await this.resolveSmartAgentDecision();
+      return await this.resolveDesiredVpnStateForDecision(decision);
+    }
     const activeInfo = await this.resolveActiveTunnelInfo();
     const appSplitEnabled = await loadAppSplitEnabled(this.context as common.VpnExtensionContext, true);
     const selectedSplitApps = await loadSelectedSplitApps(this.context as common.VpnExtensionContext, true);
-    return {
+    const state: DesiredVpnState = {
       activeInfo: activeInfo,
       appSplitEnabled: appSplitEnabled,
       selectedSplitApps: selectedSplitApps,
@@ -376,12 +443,14 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       decisionSummary: 'manual active tunnel',
       fingerprint: this.buildVpnStateFingerprint(activeInfo, appSplitEnabled, selectedSplitApps)
     };
+    return state;
   }
 
   private async resolveDesiredVpnStateForDecision(decision: SmartAgentDecision): Promise<DesiredVpnState> {
+    this.lastPhysicalNetworkSignature = this.buildPhysicalNetworkSignature(decision.network);
     const appSplitEnabled = await loadAppSplitEnabled(this.context as common.VpnExtensionContext, true);
     const selectedSplitApps = await loadSelectedSplitApps(this.context as common.VpnExtensionContext, true);
-    return {
+    const state: DesiredVpnState = {
       activeInfo: decision.selectedActiveInfo,
       appSplitEnabled: appSplitEnabled,
       selectedSplitApps: selectedSplitApps,
@@ -389,12 +458,15 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       decisionSummary: decision.summary,
       fingerprint: this.buildVpnStateFingerprint(decision.selectedActiveInfo, appSplitEnabled, selectedSplitApps)
     };
+    return state;
   }
 
   private canReuseRunningTunnel(desiredState: DesiredVpnState): boolean {
-    return this.tunnelHandle !== 0 &&
+    return desiredState.activeInfo.configText.length > 0 &&
+      this.tunnelHandle !== 0 &&
       this.vpnConnection !== undefined &&
       this.isCurrentNativeTunnelAlive() &&
+      queryVpnNetworkAvailable() !== false &&
       this.runningConfigFingerprint.length > 0 &&
       this.runningConfigFingerprint === desiredState.fingerprint;
   }
@@ -472,26 +544,37 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       return normalized;
     }
 
-    const dohResolved = await this.resolveEndpointHostViaDoh(normalized);
+    const strategy = new SmartAgentStrategy(this.context as common.VpnExtensionContext);
+    const network = strategy.collectNetworkSnapshot();
+    const preferIpv6 = network.ipv6Available && !network.ipv4Available;
+
+    const dohResolved = await this.resolveEndpointHostViaDoh(normalized, preferIpv6);
     if (dohResolved.length > 0) {
       return dohResolved;
     }
 
-    const addresses = await connection.getAddressesByName(normalized);
-    if (addresses.length === 0) {
-      throw new Error('endpoint did not resolve: ' + normalized);
-    }
-
-    for (let index = 0; index < addresses.length; index++) {
-      const address = addresses[index].address;
-      if (address.length > 0 && address.indexOf(':') < 0) {
-        return address;
+    const physicalNetHandle = strategy.resolvePhysicalNetHandle();
+    if (physicalNetHandle !== undefined) {
+      const physicalResolved = await this.resolveEndpointHostViaNetHandle(normalized, physicalNetHandle, preferIpv6);
+      if (physicalResolved.length > 0) {
+        return physicalResolved;
       }
     }
-    return addresses[0].address;
+
+    const systemResolved = await this.resolveEndpointHostViaSystemDns(normalized, preferIpv6);
+    if (systemResolved.length > 0) {
+      return systemResolved;
+    }
+
+    const directDohResolved = await this.resolveEndpointHostViaDirectDohFallback(normalized, preferIpv6);
+    if (directDohResolved.length > 0) {
+      return directDohResolved;
+    }
+
+    throw new Error('endpoint did not resolve to a valid IP: ' + normalized);
   }
 
-  private async resolveEndpointHostViaDoh(host: string): Promise<string> {
+  private async resolveEndpointHostViaDoh(host: string, preferIpv6: boolean): Promise<string> {
     const settings = await loadDohSettings(this.context as common.VpnExtensionContext, true);
     if (!settings.enabled) {
       return '';
@@ -502,66 +585,511 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       return '';
     }
 
-    const ipv4 = await this.queryDohAddress(provider, host, 'A');
-    if (ipv4.length > 0) {
-      hilog.info(DOMAIN, TAG, 'endpoint doh resolved host=%{public}s type=A value=%{public}s', host, ipv4);
-      return ipv4;
-    }
+    return await this.resolveHostFromDohProvider(
+      provider,
+      host,
+      preferIpv6,
+      DOH_CONNECT_TIMEOUT_MS,
+      DOH_READ_TIMEOUT_MS,
+      'configured'
+    );
+  }
 
-    const ipv6 = await this.queryDohAddress(provider, host, 'AAAA');
-    if (ipv6.length > 0) {
-      hilog.info(DOMAIN, TAG, 'endpoint doh resolved host=%{public}s type=AAAA value=%{public}s', host, ipv6);
-      return ipv6;
+  private async resolveEndpointHostViaDirectDohFallback(host: string, preferIpv6: boolean): Promise<string> {
+    const providers = preferIpv6 ? IPV6_DIRECT_DOH_PROVIDERS : IPV4_DIRECT_DOH_PROVIDERS;
+    for (let index = 0; index < providers.length; index++) {
+      const resolved = await this.resolveHostFromDohProvider(
+        providers[index],
+        host,
+        preferIpv6,
+        FALLBACK_DOH_CONNECT_TIMEOUT_MS,
+        FALLBACK_DOH_READ_TIMEOUT_MS,
+        'directFallback'
+      );
+      if (resolved.length > 0) {
+        return resolved;
+      }
     }
-
     return '';
   }
 
-  private async queryDohAddress(provider: string, host: string, recordType: string): Promise<string> {
+  private async resolveHostFromDohProvider(
+    provider: string,
+    host: string,
+    preferIpv6: boolean,
+    connectTimeoutMs: number,
+    readTimeoutMs: number,
+    sourceLabel: string
+  ): Promise<string> {
+    const recordOrder: string[] = preferIpv6 ? ['AAAA', 'A'] : ['A', 'AAAA'];
+    for (let index = 0; index < recordOrder.length; index++) {
+      const recordType = recordOrder[index];
+      const queryResult = await this.queryDohAddresses(provider, host, recordType, connectTimeoutMs, readTimeoutMs);
+      if (queryResult.transportFailed) {
+        hilog.warn(
+          DOMAIN,
+          TAG,
+          'abort unreachable doh provider source=%{public}s provider=%{public}s host=%{public}s',
+          sourceLabel,
+          provider,
+          host
+        );
+        return '';
+      }
+      const selected = this.selectValidEndpointAddress(
+        queryResult.addresses,
+        host,
+        sourceLabel + '-doh-' + recordType,
+        preferIpv6
+      );
+      if (selected.length > 0) {
+        hilog.info(
+          DOMAIN,
+          TAG,
+          'endpoint doh resolved source=%{public}s host=%{public}s type=%{public}s value=%{public}s',
+          sourceLabel,
+          host,
+          recordType,
+          selected
+        );
+        return selected;
+      }
+    }
+    return '';
+  }
+
+  private async resolveEndpointHostViaNetHandle(
+    host: string,
+    netHandle: connection.NetHandle,
+    preferIpv6: boolean
+  ): Promise<string> {
+    try {
+      const addresses = await netHandle.getAddressesByName(host);
+      const candidates = this.extractNetAddressStrings(addresses);
+      const selected = this.selectValidEndpointAddress(
+        candidates,
+        host,
+        'physicalNet:' + String(netHandle.netId),
+        preferIpv6
+      );
+      if (selected.length > 0) {
+        hilog.info(
+          DOMAIN,
+          TAG,
+          'endpoint physical dns resolved netId=%{public}d host=%{public}s value=%{public}s',
+          netHandle.netId,
+          host,
+          selected
+        );
+      }
+      return selected;
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(
+        DOMAIN,
+        TAG,
+        'endpoint physical dns failed netId=%{public}d host=%{public}s error=%{public}s',
+        netHandle.netId,
+        host,
+        this.formatError(error)
+      );
+      return '';
+    }
+  }
+
+  private async resolveEndpointHostViaSystemDns(host: string, preferIpv6: boolean): Promise<string> {
+    try {
+      const addresses = await connection.getAddressesByName(host);
+      const candidates = this.extractNetAddressStrings(addresses);
+      const selected = this.selectValidEndpointAddress(candidates, host, 'systemDns', preferIpv6);
+      if (selected.length > 0) {
+        hilog.info(DOMAIN, TAG, 'endpoint system dns resolved host=%{public}s value=%{public}s', host, selected);
+      }
+      return selected;
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'endpoint system dns failed host=%{public}s error=%{public}s', host, this.formatError(error));
+      return '';
+    }
+  }
+
+  private extractNetAddressStrings(addresses: connection.NetAddress[]): string[] {
+    const result: string[] = [];
+    for (let index = 0; index < addresses.length; index++) {
+      const address = (addresses[index].address || '').trim();
+      if (address.length > 0) {
+        result.push(address);
+      }
+    }
+    return result;
+  }
+
+  private selectValidEndpointAddress(
+    candidates: string[],
+    host: string,
+    source: string,
+    preferIpv6: boolean
+  ): string {
+    let firstIpv4 = '';
+    let firstIpv6 = '';
+    for (let index = 0; index < candidates.length; index++) {
+      const candidate = candidates[index].trim();
+      if (candidate.length === 0) {
+        continue;
+      }
+      if (this.isFakeIpAddress(candidate)) {
+        hilog.warn(
+          DOMAIN,
+          TAG,
+          'ignore fake ip endpoint candidate source=%{public}s host=%{public}s value=%{public}s',
+          source,
+          host,
+          candidate
+        );
+        continue;
+      }
+      if (candidate.indexOf(':') >= 0) {
+        if (firstIpv6.length === 0) {
+          firstIpv6 = candidate;
+        }
+      } else if (this.isIpAddress(candidate)) {
+        if (firstIpv4.length === 0) {
+          firstIpv4 = candidate;
+        }
+      }
+    }
+    if (preferIpv6) {
+      return firstIpv6.length > 0 ? firstIpv6 : firstIpv4;
+    }
+    return firstIpv4.length > 0 ? firstIpv4 : firstIpv6;
+  }
+
+  private async queryDohAddresses(
+    provider: string,
+    host: string,
+    recordType: string,
+    connectTimeoutMs: number,
+    readTimeoutMs: number
+  ): Promise<DohQueryResult> {
+    const wireResult = await this.queryDohAddressesByWire(
+      provider,
+      host,
+      recordType,
+      connectTimeoutMs,
+      readTimeoutMs
+    );
+    if (wireResult.supported || wireResult.transportFailed) {
+      return wireResult;
+    }
+    return await this.queryDohAddressesByJson(
+      provider,
+      host,
+      recordType,
+      connectTimeoutMs,
+      readTimeoutMs
+    );
+  }
+
+  private async queryDohAddressesByWire(
+    provider: string,
+    host: string,
+    recordType: string,
+    connectTimeoutMs: number,
+    readTimeoutMs: number
+  ): Promise<DohQueryResult> {
+    const recordTypeCode = recordType === 'AAAA' ? DNS_RECORD_TYPE_AAAA : DNS_RECORD_TYPE_A;
+    const wireQuery = this.buildDnsWireQuery(host, recordTypeCode);
+    if (wireQuery.length === 0) {
+      const unsupported: DohQueryResult = { supported: false, transportFailed: false, addresses: [] };
+      return unsupported;
+    }
+
     const request = http.createHttp();
-    const requestUrl = provider + '?name=' + encodeURIComponent(host) + '&type=' + encodeURIComponent(recordType);
+    const headers: DohWireHeaders = {
+      'Content-Type': 'application/dns-message',
+      Accept: 'application/dns-message',
+      'Cache-Control': 'no-cache, no-store'
+    };
+    try {
+      const options: http.HttpRequestOptions = {
+        method: http.RequestMethod.POST,
+        extraData: wireQuery.buffer,
+        expectDataType: http.HttpDataType.ARRAY_BUFFER,
+        usingCache: false,
+        readTimeout: readTimeoutMs,
+        connectTimeout: connectTimeoutMs,
+        header: headers
+      };
+      const response = await request.request(provider, options);
+      if (response.responseCode < http.ResponseCode.OK || response.responseCode >= 300 ||
+        response.resultType !== http.HttpDataType.ARRAY_BUFFER) {
+        const unsupported: DohQueryResult = { supported: false, transportFailed: false, addresses: [] };
+        return unsupported;
+      }
+      const responseBytes = new Uint8Array(response.result as ArrayBuffer);
+      if (responseBytes.length < 12) {
+        const unsupported: DohQueryResult = { supported: false, transportFailed: false, addresses: [] };
+        return unsupported;
+      }
+      const parsed: DohQueryResult = {
+        supported: true,
+        transportFailed: false,
+        addresses: this.parseDnsWireResponse(responseBytes, recordTypeCode)
+      };
+      return parsed;
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(
+        DOMAIN,
+        TAG,
+        'endpoint doh wire query failed provider=%{public}s host=%{public}s type=%{public}s error=%{public}s',
+        provider,
+        host,
+        recordType,
+        this.formatError(error)
+      );
+      const failed: DohQueryResult = { supported: false, transportFailed: true, addresses: [] };
+      return failed;
+    } finally {
+      request.destroy();
+    }
+  }
+
+  private async queryDohAddressesByJson(
+    provider: string,
+    host: string,
+    recordType: string,
+    connectTimeoutMs: number,
+    readTimeoutMs: number
+  ): Promise<DohQueryResult> {
+    const request = http.createHttp();
+    const separator = provider.indexOf('?') >= 0 ? '&' : '?';
+    const requestUrl = provider + separator + 'name=' + encodeURIComponent(host) + '&type=' + encodeURIComponent(recordType);
+    const headers: DohJsonHeaders = {
+      Accept: 'application/dns-json, application/json, text/plain, */*',
+      'Cache-Control': 'no-cache, no-store'
+    };
     try {
       const options: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        usingCache: true,
-        readTimeout: DOH_RESOLVE_TIMEOUT_MS,
-        connectTimeout: DOH_RESOLVE_TIMEOUT_MS,
-        header: {
-          Accept: 'application/dns-json, application/json, text/plain, */*'
-        }
+        usingCache: false,
+        readTimeout: readTimeoutMs,
+        connectTimeout: connectTimeoutMs,
+        header: headers
       };
       const response = await request.request(requestUrl, options);
       if (response.responseCode < http.ResponseCode.OK || response.responseCode >= 300 ||
         response.resultType !== http.HttpDataType.ARRAY_BUFFER) {
-        return '';
+        const unsupported: DohQueryResult = { supported: false, transportFailed: false, addresses: [] };
+        return unsupported;
       }
       const text = buffer.from(new Uint8Array(response.result as ArrayBuffer)).toString('utf8');
       const payload = JSON.parse(text) as DnsJsonResponse;
       if (!Array.isArray(payload.Answer)) {
-        return '';
+        const empty: DohQueryResult = { supported: true, transportFailed: false, addresses: [] };
+        return empty;
       }
+      const results: string[] = [];
       for (let index = 0; index < payload.Answer.length; index++) {
         const answer = payload.Answer[index];
         if (answer === undefined || answer.data === undefined || answer.type === undefined) {
           continue;
         }
-        if ((recordType === 'A' && answer.type === 1) || (recordType === 'AAAA' && answer.type === 28)) {
+        if ((recordType === 'A' && answer.type === DNS_RECORD_TYPE_A) ||
+          (recordType === 'AAAA' && answer.type === DNS_RECORD_TYPE_AAAA)) {
           const value = answer.data.trim();
           if (value.length > 0) {
-            return value;
+            results.push(value);
           }
         }
       }
-      return '';
+      const parsed: DohQueryResult = { supported: true, transportFailed: false, addresses: results };
+      return parsed;
     } catch (err) {
       const error = err as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'endpoint doh query failed host=%{public}s type=%{public}s error=%{public}s',
-        host, recordType, this.formatError(error));
-      return '';
+      hilog.warn(
+        DOMAIN,
+        TAG,
+        'endpoint doh json query failed provider=%{public}s host=%{public}s type=%{public}s error=%{public}s',
+        provider,
+        host,
+        recordType,
+        this.formatError(error)
+      );
+      const failed: DohQueryResult = { supported: false, transportFailed: true, addresses: [] };
+      return failed;
     } finally {
       request.destroy();
     }
+  }
+
+  private buildDnsWireQuery(host: string, recordTypeCode: number): Uint8Array {
+    let normalized = host.trim();
+    while (normalized.endsWith('.')) {
+      normalized = normalized.substring(0, normalized.length - 1);
+    }
+    if (normalized.length === 0) {
+      return new Uint8Array(0);
+    }
+
+    const labels = normalized.split('.');
+    let qnameLength = 1;
+    for (let index = 0; index < labels.length; index++) {
+      const label = labels[index];
+      if (label.length === 0 || label.length > 63) {
+        return new Uint8Array(0);
+      }
+      qnameLength += 1 + label.length;
+    }
+
+    const query = new Uint8Array(12 + qnameLength + 4);
+    query[2] = 0x01; // RD=1
+    query[5] = 0x01; // QDCOUNT=1
+    let offset = 12;
+    for (let index = 0; index < labels.length; index++) {
+      const label = labels[index];
+      query[offset++] = label.length;
+      for (let charIndex = 0; charIndex < label.length; charIndex++) {
+        query[offset++] = label.charCodeAt(charIndex) & 0xff;
+      }
+    }
+    query[offset++] = 0x00;
+    query[offset++] = (recordTypeCode >> 8) & 0xff;
+    query[offset++] = recordTypeCode & 0xff;
+    query[offset++] = 0x00;
+    query[offset++] = 0x01; // QCLASS=IN
+    return query;
+  }
+
+  private parseDnsWireResponse(bytes: Uint8Array, expectedTypeCode: number): string[] {
+    if (bytes.length < 12) {
+      return [];
+    }
+    const isResponse = (bytes[2] & 0x80) !== 0;
+    const rcode = bytes[3] & 0x0f;
+    if (!isResponse || rcode !== 0) {
+      return [];
+    }
+
+    const qdcount = (bytes[4] << 8) | bytes[5];
+    const ancount = (bytes[6] << 8) | bytes[7];
+    let offset = 12;
+    for (let index = 0; index < qdcount; index++) {
+      offset = this.skipDnsWireName(bytes, offset);
+      if (offset < 0 || offset + 4 > bytes.length) {
+        return [];
+      }
+      offset += 4;
+    }
+
+    const results: string[] = [];
+    for (let index = 0; index < ancount; index++) {
+      offset = this.skipDnsWireName(bytes, offset);
+      if (offset < 0 || offset + 10 > bytes.length) {
+        break;
+      }
+      const rtype = (bytes[offset] << 8) | bytes[offset + 1];
+      const rclass = (bytes[offset + 2] << 8) | bytes[offset + 3];
+      const rdlength = (bytes[offset + 8] << 8) | bytes[offset + 9];
+      const rdataOffset = offset + 10;
+      const nextOffset = rdataOffset + rdlength;
+      if (nextOffset > bytes.length) {
+        break;
+      }
+      if (rclass === 1 && rtype === expectedTypeCode) {
+        if (expectedTypeCode === DNS_RECORD_TYPE_A && rdlength === 4) {
+          results.push(
+            String(bytes[rdataOffset]) + '.' +
+            String(bytes[rdataOffset + 1]) + '.' +
+            String(bytes[rdataOffset + 2]) + '.' +
+            String(bytes[rdataOffset + 3])
+          );
+        } else if (expectedTypeCode === DNS_RECORD_TYPE_AAAA && rdlength === 16) {
+          const groups: string[] = [];
+          for (let groupIndex = 0; groupIndex < 8; groupIndex++) {
+            const pairOffset = rdataOffset + groupIndex * 2;
+            const value = (bytes[pairOffset] << 8) | bytes[pairOffset + 1];
+            groups.push(value.toString(16));
+          }
+          results.push(groups.join(':'));
+        }
+      }
+      offset = nextOffset;
+    }
+    return results;
+  }
+
+  private skipDnsWireName(bytes: Uint8Array, startOffset: number): number {
+    let offset = startOffset;
+    while (offset < bytes.length) {
+      const length = bytes[offset];
+      if (length === 0) {
+        return offset + 1;
+      }
+      if ((length & 0xc0) === 0xc0) {
+        if (offset + 2 > bytes.length) {
+          return -1;
+        }
+        return offset + 2;
+      }
+      if ((length & 0xc0) !== 0) {
+        return -1;
+      }
+      offset += 1 + length;
+    }
+    return -1;
+  }
+
+  private isFakeIpAddress(value: string): boolean {
+    const normalized = value.trim().toLowerCase();
+    if (normalized.length === 0 || normalized === '0.0.0.0' || normalized === '::') {
+      return true;
+    }
+    if (normalized.indexOf(':') < 0) {
+      return this.isFakeIpv4Address(normalized);
+    }
+    if (normalized.startsWith('::ffff:')) {
+      const mapped = normalized.substring(7);
+      if (mapped.indexOf('.') >= 0) {
+        return this.isFakeIpv4Address(mapped);
+      }
+      const mappedGroups = mapped.split(':');
+      if (mappedGroups.length === 2) {
+        const high = Number.parseInt(mappedGroups[0], 16);
+        if (!Number.isNaN(high)) {
+          const firstOctet = (high >> 8) & 0xff;
+          const secondOctet = high & 0xff;
+          return firstOctet === 198 && (secondOctet === 18 || secondOctet === 19);
+        }
+      }
+    }
+    const firstColon = normalized.indexOf(':');
+    const firstGroupText = firstColon >= 0 ? normalized.substring(0, firstColon) : normalized;
+    if (firstGroupText.length === 0) {
+      return false;
+    }
+    const firstGroup = Number.parseInt(firstGroupText, 16);
+    if (Number.isNaN(firstGroup)) {
+      return false;
+    }
+    // RFC 4193 L=0 (fc00::/8) is unassigned and used for IPv6 FakeIP (e.g. fc00::/18).
+    // Valid local ULA addresses use fd00::/8 and remain allowed.
+    return firstGroup >= 0xfc00 && firstGroup <= 0xfcff;
+  }
+
+  private isFakeIpv4Address(value: string): boolean {
+    const parts = value.split('.');
+    if (parts.length !== 4) {
+      return false;
+    }
+    const first = Number(parts[0]);
+    const second = Number(parts[1]);
+    if (!Number.isInteger(first) || !Number.isInteger(second)) {
+      return false;
+    }
+    // 198.18.0.0/15 is the standard IPv4 FakeIP range (Clash/Mihomo/sing-box/Surge/etc.).
+    return first === 198 && (second === 18 || second === 19);
   }
 
   private normalizeDohProvider(value: string): string {
@@ -754,17 +1282,23 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
     return value;
   }
 
-  private async cleanup(publishStopped: boolean = true): Promise<void> {
+  private async cleanup(publishStopped: boolean = true, stopObserver: boolean = false): Promise<void> {
     hilog.info(
       DOMAIN,
       TAG,
-      'WgVpnExtension cleanup begin handle=%{public}d hasConnection=%{public}s activeId=%{public}s publishStopped=%{public}s',
+      'WgVpnExtension cleanup begin handle=%{public}d hasConnection=%{public}s activeId=%{public}s publishStopped=%{public}s stopObserver=%{public}s',
       this.tunnelHandle,
       String(this.vpnConnection !== undefined),
       this.activeTunnelId,
-      String(publishStopped)
+      String(publishStopped),
+      String(stopObserver)
     );
-    this.stopNetworkObserver();
+    if (stopObserver) {
+      this.stopNetworkObserver();
+      this.clearPendingNetworkStrategyTimer();
+      this.pendingNetworkStrategyNeedsReeval = false;
+      this.pendingNetworkStrategyReason = '';
+    }
     this.stopDataTransferNotificationUpdates();
     this.stopRuntimeStatusPublishUpdates();
     this.stopNativeTunnelHealthMonitor();
@@ -785,6 +1319,7 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
     }
 
     if (this.vpnConnection !== undefined) {
+      this.refreshKnownVpnNetIds();
       const connectionToDestroy = this.vpnConnection;
       this.vpnConnection = undefined;
       await connectionToDestroy.destroy().catch((err: BusinessError) => {
@@ -899,64 +1434,208 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
   }
 
   private startNetworkObserver(): void {
-    if (this.netConnection !== undefined) {
+    if (this.networkObservers.length > 0) {
       return;
     }
 
+    this.refreshKnownVpnNetIds();
+    this.registerNetworkObserver('default');
+    const wifiSpecifier: connection.NetSpecifier = {
+      netCapabilities: {
+        bearerTypes: [connection.NetBearType.BEARER_WIFI],
+        networkCap: [connection.NetCap.NET_CAPABILITY_INTERNET]
+      }
+    };
+    this.registerNetworkObserver('wifi', wifiSpecifier);
+    const cellularSpecifier: connection.NetSpecifier = {
+      netCapabilities: {
+        bearerTypes: [connection.NetBearType.BEARER_CELLULAR],
+        networkCap: [connection.NetCap.NET_CAPABILITY_INTERNET]
+      }
+    };
+    this.registerNetworkObserver('cellular', cellularSpecifier);
+  }
+
+  private registerNetworkObserver(label: string, specifier?: connection.NetSpecifier): void {
     try {
-      const netConnection = connection.createNetConnection();
+      const netConnection = specifier === undefined
+        ? connection.createNetConnection()
+        : connection.createNetConnection(specifier);
       netConnection.on('netAvailable', (netHandle: connection.NetHandle) => {
-        this.handleNetworkChanged('netAvailable', netHandle).catch((err: BusinessError) => {
-          hilog.warn(DOMAIN, TAG, 'handle netAvailable failed: %{public}s', this.formatError(err));
+        this.handleNetworkChanged(label + ':netAvailable', netHandle).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'handle netAvailable failed label=%{public}s error=%{public}s',
+            label, this.formatError(err));
         });
       });
       netConnection.on('netCapabilitiesChange', (info: connection.NetCapabilityInfo) => {
-        this.handleNetworkChanged('netCapabilitiesChange', info.netHandle).catch((err: BusinessError) => {
-          hilog.warn(DOMAIN, TAG, 'handle netCapabilitiesChange failed: %{public}s', this.formatError(err));
-        });
+        this.handleNetworkChanged(label + ':netCapabilitiesChange', info.netHandle, info.netCap)
+          .catch((err: BusinessError) => {
+            hilog.warn(DOMAIN, TAG, 'handle netCapabilitiesChange failed label=%{public}s error=%{public}s',
+              label, this.formatError(err));
+          });
+      });
+      netConnection.on('netConnectionPropertiesChange', (info: connection.NetConnectionPropertyInfo) => {
+        this.handleNetworkChanged(label + ':netConnectionPropertiesChange', info.netHandle)
+          .catch((err: BusinessError) => {
+            hilog.warn(DOMAIN, TAG, 'handle netConnectionPropertiesChange failed label=%{public}s error=%{public}s',
+              label, this.formatError(err));
+          });
       });
       netConnection.on('netLost', (netHandle: connection.NetHandle) => {
-        hilog.info(DOMAIN, TAG, 'network lost netId=%{public}d', netHandle.netId);
-        this.handleNetworkChanged('netLost', netHandle).catch((err: BusinessError) => {
-          hilog.warn(DOMAIN, TAG, 'handle netLost failed: %{public}s', this.formatError(err));
+        hilog.info(DOMAIN, TAG, 'network lost label=%{public}s netId=%{public}d', label, netHandle.netId);
+        this.handleNetworkChanged(label + ':netLost', netHandle).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'handle netLost failed label=%{public}s error=%{public}s',
+            label, this.formatError(err));
         });
       });
       netConnection.register((err: BusinessError) => {
         if (err !== undefined && err.code !== 0) {
-          hilog.warn(DOMAIN, TAG, 'network observer register failed: %{public}s', this.formatError(err));
+          hilog.warn(DOMAIN, TAG, 'network observer register failed label=%{public}s error=%{public}s',
+            label, this.formatError(err));
           return;
         }
-        hilog.info(DOMAIN, TAG, 'network observer registered');
+        hilog.info(DOMAIN, TAG, 'network observer registered label=%{public}s', label);
       });
-      this.netConnection = netConnection;
+      this.networkObservers.push(netConnection);
     } catch (err) {
       const error = err as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'start network observer failed: %{public}s', this.formatError(error));
+      hilog.warn(DOMAIN, TAG, 'start network observer failed label=%{public}s error=%{public}s',
+        label, this.formatError(error));
     }
   }
 
   private stopNetworkObserver(): void {
-    const netConnection = this.netConnection;
-    if (netConnection === undefined) {
+    if (this.networkObservers.length === 0) {
       return;
     }
-    this.netConnection = undefined;
-    try {
-      netConnection.unregister((err: BusinessError) => {
-        if (err !== undefined && err.code !== 0) {
-          hilog.warn(DOMAIN, TAG, 'network observer unregister failed: %{public}s', this.formatError(err));
-          return;
-        }
-        hilog.info(DOMAIN, TAG, 'network observer unregistered');
-      });
-    } catch (err) {
-      const error = err as BusinessError;
-      hilog.warn(DOMAIN, TAG, 'stop network observer failed: %{public}s', this.formatError(error));
+    const observers = this.networkObservers;
+    this.networkObservers = [];
+    for (let index = 0; index < observers.length; index++) {
+      const netConnection = observers[index];
+      try {
+        netConnection.unregister((err: BusinessError) => {
+          if (err !== undefined && err.code !== 0) {
+            hilog.warn(DOMAIN, TAG, 'network observer unregister failed: %{public}s', this.formatError(err));
+            return;
+          }
+          hilog.info(DOMAIN, TAG, 'network observer unregistered');
+        });
+      } catch (err) {
+        const error = err as BusinessError;
+        hilog.warn(DOMAIN, TAG, 'stop network observer failed: %{public}s', this.formatError(error));
+      }
     }
   }
 
-  private async handleNetworkChanged(reason: string, netHandle: connection.NetHandle): Promise<void> {
+  private refreshKnownVpnNetIds(): void {
+    try {
+      const netHandles: connection.NetHandle[] = connection.getAllNetsSync();
+      for (let index = 0; index < netHandles.length; index++) {
+        const netHandle = netHandles[index];
+        if (netHandle.netId === 0) {
+          continue;
+        }
+        try {
+          const capabilities = connection.getNetCapabilitiesSync(netHandle);
+          const bearerTypes: connection.NetBearType[] = capabilities.bearerTypes || [];
+          if (bearerTypes.includes(connection.NetBearType.BEARER_VPN)) {
+            this.recordVpnNetId(netHandle.netId);
+          }
+        } catch (err) {
+          // Ignore handles that vanished during enumeration.
+        }
+      }
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'refresh known vpn net ids failed: %{public}s', this.formatError(error));
+    }
+  }
+
+  private recordVpnNetId(netId: number): void {
+    if (netId === 0) {
+      return;
+    }
+    if (this.knownVpnNetIds.size > 64) {
+      this.knownVpnNetIds.clear();
+    }
+    this.knownVpnNetIds.add(netId);
+  }
+
+  private isVpnNetEvent(
+    netHandle: connection.NetHandle,
+    capabilities?: connection.NetCapabilities
+  ): boolean {
+    if (netHandle.netId === 0) {
+      return false;
+    }
+    if (this.knownVpnNetIds.has(netHandle.netId)) {
+      return true;
+    }
+    if (capabilities !== undefined) {
+      const bearerTypes: connection.NetBearType[] = capabilities.bearerTypes || [];
+      if (bearerTypes.includes(connection.NetBearType.BEARER_VPN)) {
+        this.recordVpnNetId(netHandle.netId);
+        return true;
+      }
+      return false;
+    }
+    try {
+      const resolved = connection.getNetCapabilitiesSync(netHandle);
+      const bearerTypes: connection.NetBearType[] = resolved.bearerTypes || [];
+      if (bearerTypes.includes(connection.NetBearType.BEARER_VPN)) {
+        this.recordVpnNetId(netHandle.netId);
+        return true;
+      }
+    } catch (err) {
+      // On netLost, the net handle is already removed from the system; rely on knownVpnNetIds.
+    }
+    return false;
+  }
+
+  private async handleNetworkChanged(
+    reason: string,
+    netHandle: connection.NetHandle,
+    capabilities?: connection.NetCapabilities
+  ): Promise<void> {
+    if (this.isVpnNetEvent(netHandle, capabilities)) {
+      hilog.info(DOMAIN, TAG, 'ignore vpn network event reason=%{public}s netId=%{public}d', reason, netHandle.netId);
+      return;
+    }
     hilog.info(DOMAIN, TAG, 'network changed reason=%{public}s netId=%{public}d', reason, netHandle.netId);
+    const smartAgentEnabled = await loadSmartAgentEnabled(this.context as common.VpnExtensionContext, true);
+    if (!smartAgentEnabled) {
+      this.forceHandshake(reason);
+      return;
+    }
+    this.scheduleNetworkStrategyReevaluation(reason);
+  }
+
+  private scheduleNetworkStrategyReevaluation(reason: string): void {
+    this.pendingNetworkStrategyReason = reason;
+    if (this.networkStrategyInFlight) {
+      this.pendingNetworkStrategyNeedsReeval = true;
+      hilog.info(DOMAIN, TAG, 'queue smart agent reevaluate after in-flight reason=%{public}s', reason);
+      return;
+    }
+    this.clearPendingNetworkStrategyTimer();
+    this.pendingNetworkStrategyTimer = setTimeout(() => {
+      this.pendingNetworkStrategyTimer = -1;
+      const queuedReason = this.pendingNetworkStrategyReason;
+      this.pendingNetworkStrategyReason = '';
+      this.flushNetworkStrategyReevaluation(queuedReason).catch((err: BusinessError) => {
+        hilog.warn(DOMAIN, TAG, 'debounced smart agent reevaluate failed: %{public}s', this.formatError(err));
+      });
+    }, SMART_AGENT_NETWORK_DEBOUNCE_MS);
+  }
+
+  private clearPendingNetworkStrategyTimer(): void {
+    if (this.pendingNetworkStrategyTimer >= 0) {
+      clearTimeout(this.pendingNetworkStrategyTimer);
+      this.pendingNetworkStrategyTimer = -1;
+    }
+  }
+
+  private async flushNetworkStrategyReevaluation(reason: string): Promise<void> {
     const smartAgentEnabled = await loadSmartAgentEnabled(this.context as common.VpnExtensionContext, true);
     if (!smartAgentEnabled) {
       this.forceHandshake(reason);
@@ -966,23 +1645,44 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
     await this.applySmartAgentDecision(reason, decision);
   }
 
+  private buildPhysicalNetworkSignature(network: SmartAgentNetworkSnapshot): string {
+    return String(network.netId) + '|' +
+      String(network.isDefaultNetworkAvailable) + '|' +
+      String(network.isWifi) + '|' +
+      network.wifiSsid + '|' +
+      network.wifiGateway + '|' +
+      String(network.ipv4Available) + '|' +
+      String(network.ipv6Available);
+  }
+
   private async applySmartAgentDecision(reason: string, decision: SmartAgentDecision): Promise<void> {
     if (this.networkStrategyInFlight) {
+      this.pendingNetworkStrategyReason = reason;
+      this.pendingNetworkStrategyNeedsReeval = true;
       hilog.info(DOMAIN, TAG, 'skip smart agent reevaluate while in flight reason=%{public}s', reason);
       return;
     }
 
     this.networkStrategyInFlight = true;
     try {
+      const nextSignature = this.buildPhysicalNetworkSignature(decision.network);
+      const networkChanged = this.lastPhysicalNetworkSignature.length > 0 &&
+        this.lastPhysicalNetworkSignature !== nextSignature;
+      this.lastPhysicalNetworkSignature = nextSignature;
       hilog.info(
         DOMAIN,
         TAG,
-        'smart agent decision reason=%{public}s mode=%{public}s summary=%{public}s selectedId=%{public}s handle=%{public}d',
+        'smart agent decision reason=%{public}s mode=%{public}s summary=%{public}s selectedId=%{public}s handle=%{public}d netId=%{public}d isWifi=%{public}s gw=%{public}s ipv4=%{public}s ipv6=%{public}s',
         reason,
         decision.matchSource,
         decision.summary,
         decision.selectedActiveInfo.id,
-        this.tunnelHandle
+        this.tunnelHandle,
+        decision.network.netId,
+        String(decision.network.isWifi),
+        decision.network.wifiGateway,
+        String(decision.network.ipv4Available),
+        String(decision.network.ipv6Available)
       );
 
       if (!decision.shouldConnectVpn) {
@@ -999,7 +1699,9 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       if (this.canReuseRunningTunnel(desiredState)) {
         this.activeTunnelId = desiredState.activeInfo.id;
         this.activeTunnelName = desiredState.activeInfo.name;
-        this.forceHandshake(reason);
+        if (networkChanged) {
+          this.forceHandshake(reason);
+        }
         await this.publishRuntimeStatus(true, true);
         return;
       }
@@ -1008,6 +1710,11 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
       await this.restartWireGuard('network:' + reason, true, desiredState);
     } finally {
       this.networkStrategyInFlight = false;
+      if (this.pendingNetworkStrategyNeedsReeval) {
+        this.pendingNetworkStrategyNeedsReeval = false;
+        const nextReason = this.pendingNetworkStrategyReason.length > 0 ? this.pendingNetworkStrategyReason : 'queued';
+        this.scheduleNetworkStrategyReevaluation(nextReason);
+      }
     }
   }
 
@@ -1033,6 +1740,7 @@ export default class WgVpnExtensionAbility extends VpnExtensionAbility {
     }
 
     if (this.vpnConnection !== undefined) {
+      this.refreshKnownVpnNetIds();
       const connectionToDestroy = this.vpnConnection;
       this.vpnConnection = undefined;
       await connectionToDestroy.destroy().catch((err: BusinessError) => {

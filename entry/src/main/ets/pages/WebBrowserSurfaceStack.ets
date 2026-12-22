@@ -7,6 +7,8 @@ import {
   WebViewSurfaceNavigationEvent,
   WebViewSurfacePageEvent,
   WebViewSurfaceProgressEvent,
+  WebViewSurfaceRenderExitedEvent,
+  WebViewSurfaceRenderNotRespondingEvent,
   WebViewSurfaceScrollEvent,
   WebViewSurfaceTitleEvent,
   WebViewSurfaceFaviconEvent
@@ -45,6 +47,9 @@ export struct WebBrowserSurfaceStack {
   onFullScreenEnter: (surfaceKey: string, event: WebViewSurfaceFullScreenEvent) => void = () => {};
   onFullScreenExit: (surfaceKey: string) => void = () => {};
   onLoadError: (surfaceKey: string, event: WebViewSurfaceLoadErrorEvent) => void = () => {};
+  onRenderProcessNotResponding: (surfaceKey: string, event: WebViewSurfaceRenderNotRespondingEvent) => void = () => {};
+  onRenderProcessResponding: (surfaceKey: string) => void = () => {};
+  onRenderExited: (surfaceKey: string, event: WebViewSurfaceRenderExitedEvent) => void = () => {};
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
@@ -107,6 +112,15 @@ export struct WebBrowserSurfaceStack {
           },
           onLoadError: (event: WebViewSurfaceLoadErrorEvent): void => {
             this.onLoadError(surfaceKey, event);
+          },
+          onRenderProcessNotResponding: (event: WebViewSurfaceRenderNotRespondingEvent): void => {
+            this.onRenderProcessNotResponding(surfaceKey, event);
+          },
+          onRenderProcessResponding: (): void => {
+            this.onRenderProcessResponding(surfaceKey);
+          },
+          onRenderExited: (event: WebViewSurfaceRenderExitedEvent): void => {
+            this.onRenderExited(surfaceKey, event);
           }
         })
           .width('100%')

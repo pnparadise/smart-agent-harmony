@@ -4,6 +4,7 @@ import { productViewManager } from '@kit.AppGalleryKit';
 import { url } from '@kit.ArkTS';
 import { PromptAction } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
+import { connection } from '@kit.NetworkKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { webview } from '@kit.ArkWeb';
 import { setWebVideoFullScreenWindow } from '../entryability/ImmersiveWindow';
@@ -43,6 +44,8 @@ import {
   WebViewSurfaceNavigationEvent,
   WebViewSurfacePageEvent,
   WebViewSurfaceProgressEvent,
+  WebViewSurfaceRenderExitedEvent,
+  WebViewSurfaceRenderNotRespondingEvent,
   WebViewSurfaceScrollEvent,
   WebViewSurfaceTitleEvent,
   WebViewSurfaceFaviconEvent
@@ -68,6 +71,11 @@ const WEB_HOME_TAB_ID = WEB_CONTROLLER_ID_APP;
 const WEB_BOOKMARKS_HOME_URL = 'about:smart-bookmarks';
 const WEB_BOOKMARKS_HOME_TAB_ID = 'smart_agent_web_bookmarks';
 const WEB_NOTICE_DURATION_MS = 2500;
+const WEB_RESUME_PROBE_TIMEOUT_MS = 8000;
+const WEB_RESUME_PROBE_RETRY_MS = 1500;
+const WEB_RENDER_NOT_RESPONDING_CONFIRM_MS = 4000;
+const WEB_RENDER_EXIT_RETRY_WINDOW_MS = 15000;
+const WEB_RENDER_EXIT_MAX_AUTO_RETRIES = 2;
 const WEB_BROWSER_PULL_REFRESH_POLICY_SCRIPT =
   'JSON.stringify((function(){' +
     'try{' +
@@ -105,7 +113,10 @@ export struct WebBrowserPage {
   @Prop instanceKind: 'home' | 'bookmark' = 'home';
   @Prop @Watch('onShortcutVisibilityChanged') shortcutVisible: boolean = true;
   private resumeTimer: number = -1;
+  private resumeProbeRetryTimer: number = -1;
   private resumeRevision: number = 0;
+  private renderNotRespondingTimer: number = -1;
+  private renderNotRespondingRevision: number = 0;
   @Prop @Watch('onHostActiveChanged') hostActive: boolean = true;
   @Prop isHomeInstance: boolean = true;
   @Prop allowBookmarkHome: boolean = true;
@@ -229,6 +240,7 @@ export struct WebBrowserPage {
 
   aboutToDisappear(): void {
     this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     this.stopAllPullRefreshSpin();
     // 从未在本 ability 激活过的实例（如书签 ability 里隐藏的 home 实例）持有的是启动时读入的
     // 磁盘快照，销毁时回写会覆盖其他 ability 刚清空的堆栈状态，因此跳过持久化。
@@ -315,6 +327,18 @@ export struct WebBrowserPage {
             },
             onLoadError: (surfaceKey: string, event: WebViewSurfaceLoadErrorEvent): void => {
               this.handleWebSurfaceLoadError(surfaceKey, event);
+            },
+            onRenderProcessNotResponding: (
+              surfaceKey: string,
+              event: WebViewSurfaceRenderNotRespondingEvent
+            ): void => {
+              this.handleWebSurfaceRenderProcessNotResponding(surfaceKey, event);
+            },
+            onRenderProcessResponding: (surfaceKey: string): void => {
+              this.handleWebSurfaceRenderProcessResponding(surfaceKey);
+            },
+            onRenderExited: (surfaceKey: string, event: WebViewSurfaceRenderExitedEvent): void => {
+              this.handleWebSurfaceRenderExited(surfaceKey, event);
             }
           })
             .width('100%')
@@ -490,12 +514,16 @@ export struct WebBrowserPage {
       this.endPullRefresh(surfaceKey);
       return;
     }
+    this.displayWebError(surfaceKey, event, url);
+  }
+
+  private displayWebError(surfaceKey: string, event: WebViewSurfaceLoadErrorEvent, url: string): void {
     if (url.length > 0 && this.isBrowserStateUrl(url)) {
       this.commitCurrentUrl(url);
       this.updateActiveNavigationUrl(surfaceKey, url);
     }
     this.failActiveNavigation(surfaceKey, url);
-    this.webError = {
+    const nextError: WebBrowserErrorState = {
       visible: true,
       url: url,
       title: this.webErrorTitle(event),
@@ -503,9 +531,11 @@ export struct WebBrowserPage {
       code: event.code,
       kind: event.kind
     };
+    this.webError = nextError;
     this.loading = false;
     this.progress = 100;
     this.endPullRefresh(surfaceKey);
+    this.notifyFirstContentVisible();
   }
 
   private clearWebErrorFor(url: string): void {
@@ -596,6 +626,16 @@ export struct WebBrowserPage {
     if (!this.shouldHandleWebSurface(surfaceKey)) {
       return;
     }
+    this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
+    const isSameFailedErrorUrl = this.webError.visible && this.webError.kind !== 'http' &&
+      url.length > 0 && this.webError.url.length > 0 &&
+      this.normalizeUrl(url) === this.normalizeUrl(this.webError.url) &&
+      this.isActiveNavigationFailed(surfaceKey);
+    if (!isSameFailedErrorUrl && url.length > 0 && this.isBrowserStateUrl(url) &&
+      !this.isActiveNavigationLoading(surfaceKey)) {
+      this.beginNavigation(surfaceKey, 'load', url);
+    }
     this.setWebSurfaceScrollY(surfaceKey, 0);
     this.setBrowserPullRefreshEnabled(surfaceKey, true);
     if (url.length > 0) {
@@ -634,6 +674,8 @@ export struct WebBrowserPage {
     if (!this.shouldHandleWebSurface(surfaceKey)) {
       return;
     }
+    this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     if (isMainFrame && url.length > 0) {
       if (this.commitCurrentUrl(url)) {
         this.updateActiveNavigationUrl(surfaceKey, url);
@@ -671,6 +713,7 @@ export struct WebBrowserPage {
       return;
     }
     this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     this.endPullRefresh(surfaceKey);
     this.syncUrlFromController();
     this.updateNavigationState();
@@ -702,14 +745,21 @@ export struct WebBrowserPage {
     }
     this.syncUrlFromController();
     this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     const navigationFailed = this.isActiveNavigationFailed(surfaceKey);
     this.loading = false;
     this.progress = 100;
     this.endPullRefresh(surfaceKey);
     this.updateNavigationState();
     this.syncSurfaceTabStackSize(surfaceKey);
-    if (navigationFailed || (this.webError.visible && this.webError.kind === 'http')) {
+    if (navigationFailed || this.webError.visible) {
       return;
+    }
+    const surface = this.webSurfaceByKey(surfaceKey);
+    if (surface !== undefined) {
+      surface.renderExited = false;
+      surface.renderExitRetryCount = 0;
+      surface.needsSurfaceReset = false;
     }
     this.finishActiveNavigation(surfaceKey, this.currentUrl);
     this.saveWebCookies();
@@ -724,6 +774,7 @@ export struct WebBrowserPage {
     if (!this.shouldHandleWebSurface(surfaceKey)) {
       return;
     }
+    this.cancelResumeCheck();
     if (title.trim().length > 0) {
       this.pageTitle = title.trim();
       this.pageTitleUrl = this.currentUrl;
@@ -756,6 +807,9 @@ export struct WebBrowserPage {
   }
 
   private handleWebSurfaceScroll(surfaceKey: string, event: WebViewSurfaceScrollEvent): void {
+    if (this.shouldHandleWebSurface(surfaceKey) && this.resumeTimer >= 0) {
+      this.cancelResumeCheck();
+    }
     const scrollY = Math.max(0, event.yOffset);
     this.setWebSurfaceScrollY(surfaceKey, scrollY);
   }
@@ -923,6 +977,8 @@ export struct WebBrowserPage {
     if (this.bookmarkHomeVisible) {
       return;
     }
+    this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     if (event.kind === 'http' && event.isMainFrame) {
       // Keep the document alive for scripts and delayed redirects, even after pageEnd.
       this.webError = {
@@ -1027,6 +1083,7 @@ export struct WebBrowserPage {
 
   private resetInstanceWebController(activateAttached: boolean = true): void {
     this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     const stateKey = this.currentWebStateTabId();
     this.restoringWebState = false;
     this.clearPendingLoadUrl();
@@ -1178,6 +1235,8 @@ export struct WebBrowserPage {
   }
 
   private resetActiveWebSurface(tabId: string): void {
+    this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     const oldSurfaceKey = this.webSurfaceKey;
     this.clearPendingLoadUrl();
     const surface = this.webSurfaceRegistry.reset(tabId);
@@ -1375,10 +1434,23 @@ export struct WebBrowserPage {
       clearTimeout(this.resumeTimer);
       this.resumeTimer = -1;
     }
+    if (this.resumeProbeRetryTimer >= 0) {
+      clearTimeout(this.resumeProbeRetryTimer);
+      this.resumeProbeRetryTimer = -1;
+    }
+  }
+
+  private cancelRenderNotRespondingCheck(): void {
+    this.renderNotRespondingRevision++;
+    if (this.renderNotRespondingTimer >= 0) {
+      clearTimeout(this.renderNotRespondingTimer);
+      this.renderNotRespondingTimer = -1;
+    }
   }
 
   private onShortcutVisibilityChanged(): void {
     this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     const key = this.webSurfaceKey;
     if (!this.shortcutVisible || !this.hostActive || !this.shouldHandleWebSurface(key)) {
       return;
@@ -1387,6 +1459,19 @@ export struct WebBrowserPage {
     if (this.webError.visible || this.webFullScreen || !this.controllerAttached) {
       return;
     }
+    const surface = this.webSurfaceByKey(key);
+    if (surface !== undefined && surface.renderExited) {
+      this.recoverExitedSurface(key, this.currentUrl, 'background-exit');
+      return;
+    }
+    if (this.loading || this.isActiveNavigationLoading(key)) {
+      return;
+    }
+    this.startResumeCheck(key);
+  }
+
+  private startResumeCheck(key: string): void {
+    this.cancelResumeCheck();
     // Probe the renderer locally without issuing a network request or replaying a form.
     const revision = this.resumeRevision;
     this.resumeTimer = setTimeout((): void => {
@@ -1394,38 +1479,328 @@ export struct WebBrowserPage {
         return;
       }
       this.resumeTimer = -1;
-      if (this.hostActive && this.shouldHandleWebSurface(key) && !this.webError.visible && !this.webFullScreen) {
-        this.handleWebSurfaceLoadError(key, {
+      if (this.resumeProbeRetryTimer >= 0) {
+        clearTimeout(this.resumeProbeRetryTimer);
+        this.resumeProbeRetryTimer = -1;
+      }
+      if (!this.shortcutVisible || !this.hostActive || !this.shouldHandleWebSurface(key) ||
+        this.webError.visible || this.webFullScreen || this.loading || this.isActiveNavigationLoading(key)) {
+        return;
+      }
+      const surface = this.webSurfaceByKey(key);
+      if (surface !== undefined) {
+        surface.needsSurfaceReset = true;
+      }
+      if (!this.isDefaultNetworkAvailable()) {
+        const networkEvent: WebViewSurfaceLoadErrorEvent = {
           url: this.currentUrl,
           isMainFrame: true,
           code: 0,
-          message: '恢复后网页未响应，请重新加载',
-          kind: 'render-process'
-        });
+          message: '当前网络不可用，请检查网络后重新加载',
+          kind: 'network'
+        };
+        this.displayWebError(key, networkEvent, this.currentUrl);
+        this.onNavigationFailed();
+        return;
       }
-    }, 8000);
+      const renderEvent: WebViewSurfaceLoadErrorEvent = {
+        url: this.currentUrl,
+        isMainFrame: true,
+        code: 0,
+        message: '恢复后网页未响应，请重新加载',
+        kind: 'render-process'
+      };
+      this.displayWebError(key, renderEvent, this.currentUrl);
+      this.onNavigationFailed();
+    }, WEB_RESUME_PROBE_TIMEOUT_MS);
+    this.runResumeProbe(key, revision);
+  }
+
+  private runResumeProbe(key: string, revision: number): void {
+    if (revision !== this.resumeRevision || !this.shortcutVisible || !this.hostActive ||
+      !this.shouldHandleWebSurface(key) || !this.controllerAttached ||
+      this.webError.visible || this.webFullScreen || this.loading || this.isActiveNavigationLoading(key)) {
+      return;
+    }
     try {
       this.controller.runJavaScript('1').then((): void => {
         if (revision === this.resumeRevision) {
           this.cancelResumeCheck();
         }
       }).catch((): void => {
-        // Keep the timeout armed until a new navigation or visible frame.
+        this.scheduleResumeProbeRetry(key, revision);
       });
     } catch (err) {
-      hilog.warn(DOMAIN, TAG, 'resume probe unavailable');
+      hilog.warn(DOMAIN, TAG, 'resume probe unavailable: %{public}s', this.formatError(err));
+      this.scheduleResumeProbeRetry(key, revision);
+    }
+  }
+
+  private scheduleResumeProbeRetry(key: string, revision: number): void {
+    if (revision !== this.resumeRevision || this.resumeTimer < 0) {
+      return;
+    }
+    if (this.resumeProbeRetryTimer >= 0) {
+      clearTimeout(this.resumeProbeRetryTimer);
+    }
+    this.resumeProbeRetryTimer = setTimeout((): void => {
+      this.resumeProbeRetryTimer = -1;
+      this.runResumeProbe(key, revision);
+    }, WEB_RESUME_PROBE_RETRY_MS);
+  }
+
+  private handleWebSurfaceRenderProcessNotResponding(
+    surfaceKey: string,
+    event: WebViewSurfaceRenderNotRespondingEvent
+  ): void {
+    if (!this.shouldHandleWebSurface(surfaceKey) || !this.hostActive || !this.shortcutVisible ||
+      this.webError.visible || this.webFullScreen) {
+      return;
+    }
+    const isLoading = this.loading || this.isActiveNavigationLoading(surfaceKey);
+    const networkAvailable = this.isDefaultNetworkAvailable();
+    const url = event.url.length > 0 ? event.url : this.currentUrl;
+    hilog.warn(DOMAIN, TAG,
+      'render process not responding surface=%{public}s pid=%{public}d commitTimeout=%{public}s loading=%{public}s network=%{public}s url=%{public}s',
+      surfaceKey,
+      event.pid,
+      String(event.isNavigationCommitTimeout),
+      String(isLoading),
+      String(networkAvailable),
+      url);
+
+    // Navigation commit timeout when network is unavailable is a network stall, not a render crash.
+    if (event.isNavigationCommitTimeout && !networkAvailable) {
+      this.cancelResumeCheck();
+      this.cancelRenderNotRespondingCheck();
+      this.stopControllerLoadSafely();
+      const surface = this.webSurfaceByKey(surfaceKey);
+      if (surface !== undefined) {
+        surface.needsSurfaceReset = true;
+      }
+      const networkEvent: WebViewSurfaceLoadErrorEvent = {
+        url: url,
+        isMainFrame: true,
+        code: 0,
+        message: '当前网络不可用，请检查网络后重新加载',
+        kind: 'network'
+      };
+      this.displayWebError(surfaceKey, networkEvent, url);
+      this.onNavigationFailed();
+      return;
+    }
+
+    if (this.renderNotRespondingTimer >= 0) {
+      return;
+    }
+    const revision = ++this.renderNotRespondingRevision;
+    this.renderNotRespondingTimer = setTimeout((): void => {
+      if (revision !== this.renderNotRespondingRevision) {
+        return;
+      }
+      this.renderNotRespondingTimer = -1;
+      if (!this.shouldHandleWebSurface(surfaceKey) || !this.hostActive || !this.shortcutVisible ||
+        this.webError.visible || this.webFullScreen) {
+        return;
+      }
+      const stillLoading = this.loading || this.isActiveNavigationLoading(surfaceKey);
+      const stillNetworkAvailable = this.isDefaultNetworkAvailable();
+      const surface = this.webSurfaceByKey(surfaceKey);
+      if (surface !== undefined) {
+        surface.needsSurfaceReset = true;
+      }
+      if (!stillNetworkAvailable || (event.isNavigationCommitTimeout && stillLoading)) {
+        this.stopControllerLoadSafely();
+        const networkEvent: WebViewSurfaceLoadErrorEvent = {
+          url: url,
+          isMainFrame: true,
+          code: 0,
+          message: !stillNetworkAvailable ?
+            '当前网络不可用，请检查网络后重新加载' :
+            '页面加载超时，请检查网络后重新加载',
+          kind: 'network'
+        };
+        this.displayWebError(surfaceKey, networkEvent, url);
+        this.onNavigationFailed();
+        return;
+      }
+      const renderEvent: WebViewSurfaceLoadErrorEvent = {
+        url: url,
+        isMainFrame: true,
+        code: 0,
+        message: 'render process not responding pid=' + String(event.pid),
+        kind: 'render-process'
+      };
+      this.displayWebError(surfaceKey, renderEvent, url);
+      this.onNavigationFailed();
+    }, WEB_RENDER_NOT_RESPONDING_CONFIRM_MS);
+
+    if (!event.isNavigationCommitTimeout && !isLoading && this.controllerAttached) {
+      try {
+        this.controller.runJavaScript('1').then((): void => {
+          if (revision === this.renderNotRespondingRevision) {
+            this.cancelRenderNotRespondingCheck();
+          }
+        }).catch((): void => {
+        });
+      } catch (err) {
+      }
+    }
+  }
+
+  private handleWebSurfaceRenderProcessResponding(surfaceKey: string): void {
+    if (!this.isActiveWebSurface(surfaceKey)) {
+      return;
+    }
+    hilog.info(DOMAIN, TAG, 'render process responding surface=%{public}s', surfaceKey);
+    this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
+    if (this.webError.visible && this.webError.kind === 'render-process') {
+      const surface = this.webSurfaceByKey(surfaceKey);
+      if (surface !== undefined) {
+        surface.needsSurfaceReset = false;
+      }
+      this.webError = this.emptyWebError();
+    }
+  }
+
+  private handleWebSurfaceRenderExited(surfaceKey: string, event: WebViewSurfaceRenderExitedEvent): void {
+    const surface = this.webSurfaceByKey(surfaceKey);
+    if (surface === undefined) {
+      return;
+    }
+    surface.renderExited = true;
+    hilog.warn(DOMAIN, TAG,
+      'render exited surface=%{public}s reason=%{public}s shortcutVisible=%{public}s hostActive=%{public}s active=%{public}s',
+      surfaceKey,
+      event.reason,
+      String(this.shortcutVisible),
+      String(this.hostActive),
+      String(this.isActiveWebSurface(surfaceKey)));
+    if (!this.isActiveWebSurface(surfaceKey)) {
+      return;
+    }
+    this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
+    if (!this.shortcutVisible || !this.hostActive || this.bookmarkHomeVisible) {
+      return;
+    }
+    this.recoverExitedSurface(surfaceKey, event.url.length > 0 ? event.url : this.currentUrl, event.reason);
+  }
+
+  private recoverExitedSurfaceIfVisible(): void {
+    const key = this.webSurfaceKey;
+    if (!this.shortcutVisible || !this.hostActive || !this.shouldHandleWebSurface(key) ||
+      this.webError.visible || this.webFullScreen || !this.controllerAttached) {
+      return;
+    }
+    const surface = this.webSurfaceByKey(key);
+    if (surface !== undefined && surface.renderExited) {
+      this.recoverExitedSurface(key, this.currentUrl, 'background-exit');
+    }
+  }
+
+  private recoverExitedSurface(surfaceKey: string, eventUrl: string, reason: string): void {
+    const surface = this.webSurfaceByKey(surfaceKey);
+    if (surface === undefined || !this.shouldHandleWebSurface(surfaceKey)) {
+      return;
+    }
+    surface.renderExited = false;
+    const targetUrl = eventUrl.length > 0 && this.isWebLoadableUrl(eventUrl) ?
+      this.normalizeUrl(eventUrl) :
+      this.currentReloadUrl();
+    if (!this.isDefaultNetworkAvailable()) {
+      surface.needsSurfaceReset = true;
+      const networkEvent: WebViewSurfaceLoadErrorEvent = {
+        url: targetUrl,
+        isMainFrame: true,
+        code: 0,
+        message: '当前网络不可用，请检查网络后重新加载',
+        kind: 'network'
+      };
+      this.displayWebError(surfaceKey, networkEvent, targetUrl);
+      this.onNavigationFailed();
+      return;
+    }
+    const now = Date.now();
+    if (now - surface.lastRenderExitAt <= WEB_RENDER_EXIT_RETRY_WINDOW_MS) {
+      surface.renderExitRetryCount++;
+    } else {
+      surface.renderExitRetryCount = 1;
+    }
+    surface.lastRenderExitAt = now;
+    if (surface.renderExitRetryCount > WEB_RENDER_EXIT_MAX_AUTO_RETRIES) {
+      surface.needsSurfaceReset = true;
+      const renderEvent: WebViewSurfaceLoadErrorEvent = {
+        url: targetUrl,
+        isMainFrame: true,
+        code: 0,
+        message: reason.length > 0 ? ('render process exited reason=' + reason) : 'render process exited',
+        kind: 'render-process'
+      };
+      this.displayWebError(surfaceKey, renderEvent, targetUrl);
+      this.onNavigationFailed();
+      return;
+    }
+    hilog.info(DOMAIN, TAG,
+      'auto recover exited render surface=%{public}s retry=%{public}d url=%{public}s',
+      surfaceKey,
+      surface.renderExitRetryCount,
+      targetUrl);
+    this.endPullRefresh(surfaceKey);
+    this.beginNavigation(surfaceKey, 'refresh', targetUrl);
+    this.loading = true;
+    this.progress = 8;
+    this.webError = this.emptyWebError();
+    try {
+      this.controller.refresh();
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'refresh exited surface failed, reload url instead: %{public}s',
+        this.formatError(err));
+      this.loadUrl(targetUrl, 'refresh');
+    }
+  }
+
+  private isDefaultNetworkAvailable(): boolean {
+    try {
+      const netHandle = connection.getDefaultNetSync();
+      if (netHandle.netId === 0) {
+        return false;
+      }
+      const capabilities = connection.getNetCapabilitiesSync(netHandle);
+      const networkCaps: connection.NetCap[] = capabilities.networkCap || [];
+      if (networkCaps.length > 0 && !networkCaps.includes(connection.NetCap.NET_CAPABILITY_INTERNET)) {
+        return false;
+      }
+      return true;
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'query default network availability failed: %{public}s', this.formatError(err));
+      return true;
+    }
+  }
+
+  private stopControllerLoadSafely(): void {
+    if (!this.controllerAttached) {
+      return;
+    }
+    try {
+      this.controller.stop();
+    } catch (err) {
     }
   }
 
   private onHostActiveChanged(): void {
     this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     if (this.hostActive) {
       this.hostEverActive = true;
+      this.recoverExitedSurfaceIfVisible();
     }
   }
 
   private onBookmarkHomeVisibleFromHostChanged(): void {
     this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     const nextBookmarkHomeVisible = this.canShowBookmarkHome() && this.bookmarkHomeVisibleFromHost;
     hilog.info(DOMAIN, TAG,
       'host bookmark home visible changed next=%{public}s current=%{public}s activeSurface=%{public}s instance=%{public}s currentUrl=%{public}s surfaces=%{public}s',
@@ -1461,6 +1836,7 @@ export struct WebBrowserPage {
       this.activateAttachedSurface(this.webSurfaceKey);
     }
     this.updateNavigationState();
+    this.recoverExitedSurfaceIfVisible();
   }
 
   private onTabStateRevisionFromHostChanged(): void {
@@ -1675,14 +2051,17 @@ export struct WebBrowserPage {
       this.loadBookmarks();
       return true;
     }
-    if (this.webError.visible && this.webError.kind === 'render-process') {
-      const surface = this.webSurfaceByKey(this.webSurfaceKey);
-      if (surface !== undefined) {
-        const url = this.webError.url || this.currentUrl;
-        this.endPullRefresh(surface.surfaceKey);
-        this.resetActiveWebSurface(surface.id);
-        return this.loadUrl(url, 'refresh');
-      }
+    const surface = this.webSurfaceByKey(this.webSurfaceKey);
+    if (surface !== undefined &&
+      ((this.webError.visible && this.webError.kind === 'render-process') ||
+        surface.needsSurfaceReset ||
+        surface.renderExited)) {
+      const url = this.webError.url || this.currentUrl;
+      surface.needsSurfaceReset = false;
+      surface.renderExited = false;
+      this.endPullRefresh(surface.surfaceKey);
+      this.resetActiveWebSurface(surface.id);
+      return this.loadUrl(url, 'refresh');
     }
     const normalized = this.currentReloadUrl();
     this.beginNavigation(this.webSurfaceKey, 'refresh', normalized);
@@ -2628,9 +3007,10 @@ export struct WebBrowserPage {
         this.currentUrl,
         this.safeControllerUrl());
       if (this.syncRestoredUrlOrLoad(this.currentUrl)) {
+        this.beginNavigation(this.webSurfaceKey, 'load', this.currentUrl);
         this.updateNavigationState();
-        this.loading = false;
-        this.progress = 100;
+        this.loading = true;
+        this.progress = 8;
         this.prepareShortcut(this.currentUrl);
         return;
       }
@@ -3091,7 +3471,10 @@ export struct WebBrowserPage {
       return event.isMainFrame;
     }
     const navigation = this.activeNavigationForSurface(surfaceKey);
-    return event.isMainFrame && navigation !== undefined && navigation.status === 'loading';
+    if (navigation !== undefined) {
+      return event.isMainFrame && navigation.status === 'loading';
+    }
+    return event.isMainFrame && this.loading;
   }
 
   private normalizeUrl(value: string): string {
@@ -3259,6 +3642,7 @@ export struct WebBrowserPage {
 
   private beginNavigation(surfaceKey: string, trigger: WebNavigationTrigger, url: string): void {
     this.cancelResumeCheck();
+    this.cancelRenderNotRespondingCheck();
     const normalized = this.normalizeUrl(url);
     this.activeNavigation = {
       id: ++this.navigationSerial,
@@ -3358,6 +3742,11 @@ export struct WebBrowserPage {
       navigation.currentUrl = this.normalizeUrl(url);
     }
     navigation.status = 'failed';
+  }
+
+  private isActiveNavigationLoading(surfaceKey: string): boolean {
+    const navigation = this.activeNavigationForSurface(surfaceKey);
+    return navigation !== undefined && navigation.status === 'loading';
   }
 
   private isActiveNavigationFailed(surfaceKey: string): boolean {

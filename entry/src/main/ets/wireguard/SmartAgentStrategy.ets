@@ -52,12 +52,21 @@ interface MatchedRuleResult {
 }
 
 interface ConnectionRouteLike {
-  gateway: connection.NetAddress;
+  gateway?: connection.NetAddress;
+  hasGateway?: boolean;
   isDefaultRoute: boolean;
 }
 
 interface ConnectionLinkAddressLike {
-  address: connection.NetAddress;
+  address?: connection.NetAddress;
+}
+
+interface PhysicalNetworkCandidate {
+  netHandle: connection.NetHandle;
+  capabilities: connection.NetCapabilities;
+  properties: connection.ConnectionProperties;
+  score: number;
+  source: string;
 }
 
 export class SmartAgentStrategy {
@@ -147,7 +156,7 @@ export class SmartAgentStrategy {
     };
   }
 
-  private collectNetworkSnapshot(): SmartAgentNetworkSnapshot {
+  collectNetworkSnapshot(): SmartAgentNetworkSnapshot {
     const snapshot: SmartAgentNetworkSnapshot = {
       netId: 0,
       isDefaultNetworkAvailable: false,
@@ -160,22 +169,20 @@ export class SmartAgentStrategy {
     };
 
     try {
-      const netHandle = connection.getDefaultNetSync();
-      snapshot.netId = netHandle.netId;
-      if (netHandle.netId === 0) {
+      const physical = this.resolvePhysicalNetwork();
+      if (physical === undefined) {
         return snapshot;
       }
 
+      snapshot.netId = physical.netHandle.netId;
       snapshot.isDefaultNetworkAvailable = true;
-      const capabilities = connection.getNetCapabilitiesSync(netHandle);
-      const bearerTypes: connection.NetBearType[] = capabilities.bearerTypes;
-      const networkCaps: connection.NetCap[] = capabilities.networkCap || [];
+      const bearerTypes: connection.NetBearType[] = physical.capabilities.bearerTypes || [];
+      const networkCaps: connection.NetCap[] = physical.capabilities.networkCap || [];
       snapshot.isValidated = networkCaps.includes(connection.NetCap.NET_CAPABILITY_VALIDATED);
       snapshot.isWifi = bearerTypes.includes(connection.NetBearType.BEARER_WIFI);
 
-      const properties = connection.getConnectionPropertiesSync(netHandle);
-      const routes = (properties.routes || []) as ConnectionRouteLike[];
-      const linkAddresses = (properties.linkAddresses || []) as ConnectionLinkAddressLike[];
+      const routes = (physical.properties.routes || []) as ConnectionRouteLike[];
+      const linkAddresses = (physical.properties.linkAddresses || []) as ConnectionLinkAddressLike[];
       snapshot.ipv4Available = this.hasLinkAddressFamily(linkAddresses, NETWORK_FAMILY_IPV4) ||
         this.hasGatewayFamily(routes, NETWORK_FAMILY_IPV4);
       snapshot.ipv6Available = this.hasLinkAddressFamily(linkAddresses, NETWORK_FAMILY_IPV6) ||
@@ -185,12 +192,150 @@ export class SmartAgentStrategy {
         snapshot.wifiSsid = this.resolveLinkedWifiSsid();
         snapshot.wifiGateway = this.resolveWifiGateway(routes);
       }
+      hilog.info(
+        DOMAIN,
+        TAG,
+        'network snapshot source=%{public}s netId=%{public}d isWifi=%{public}s gw=%{public}s ipv4=%{public}s ipv6=%{public}s validated=%{public}s',
+        physical.source,
+        snapshot.netId,
+        String(snapshot.isWifi),
+        snapshot.wifiGateway,
+        String(snapshot.ipv4Available),
+        String(snapshot.ipv6Available),
+        String(snapshot.isValidated)
+      );
     } catch (err) {
       const error = err as BusinessError;
       hilog.warn(DOMAIN, TAG, 'collect network snapshot failed: %{public}s', this.formatError(error));
     }
 
     return snapshot;
+  }
+
+  resolvePhysicalNetHandle(): connection.NetHandle | undefined {
+    const physical = this.resolvePhysicalNetwork();
+    if (physical === undefined) {
+      return undefined;
+    }
+    return physical.netHandle;
+  }
+
+  private resolvePhysicalNetwork(): PhysicalNetworkCandidate | undefined {
+    try {
+      const defaultNet = connection.getDefaultNetSync();
+      if (defaultNet.netId !== 0) {
+        const defaultCandidate = this.buildPhysicalNetworkCandidate(defaultNet, 'default');
+        if (defaultCandidate !== undefined) {
+          return defaultCandidate;
+        }
+      }
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'query default network failed: %{public}s', this.formatError(error));
+    }
+
+    let netHandles: connection.NetHandle[] = [];
+    try {
+      netHandles = connection.getAllNetsSync();
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(DOMAIN, TAG, 'query all networks failed: %{public}s', this.formatError(error));
+      return undefined;
+    }
+
+    let bestCandidate: PhysicalNetworkCandidate | undefined = undefined;
+    for (let index = 0; index < netHandles.length; index++) {
+      const candidate = this.buildPhysicalNetworkCandidate(netHandles[index], 'allNets');
+      if (candidate === undefined) {
+        continue;
+      }
+      if (bestCandidate === undefined ||
+        candidate.score > bestCandidate.score ||
+        (candidate.score === bestCandidate.score && candidate.netHandle.netId > bestCandidate.netHandle.netId)) {
+        bestCandidate = candidate;
+      }
+    }
+    return bestCandidate;
+  }
+
+  private buildPhysicalNetworkCandidate(
+    netHandle: connection.NetHandle,
+    source: string
+  ): PhysicalNetworkCandidate | undefined {
+    if (netHandle.netId === 0) {
+      return undefined;
+    }
+    try {
+      const capabilities = connection.getNetCapabilitiesSync(netHandle);
+      const bearerTypes: connection.NetBearType[] = capabilities.bearerTypes || [];
+      if (bearerTypes.includes(connection.NetBearType.BEARER_VPN)) {
+        return undefined;
+      }
+      const properties = connection.getConnectionPropertiesSync(netHandle);
+      const candidate: PhysicalNetworkCandidate = {
+        netHandle: netHandle,
+        capabilities: capabilities,
+        properties: properties,
+        score: this.scorePhysicalNetwork(capabilities, properties),
+        source: source
+      };
+      return candidate;
+    } catch (err) {
+      const error = err as BusinessError;
+      hilog.warn(
+        DOMAIN,
+        TAG,
+        'inspect physical network failed source=%{public}s netId=%{public}d error=%{public}s',
+        source,
+        netHandle.netId,
+        this.formatError(error)
+      );
+      return undefined;
+    }
+  }
+
+  private scorePhysicalNetwork(
+    capabilities: connection.NetCapabilities,
+    properties: connection.ConnectionProperties
+  ): number {
+    const bearerTypes: connection.NetBearType[] = capabilities.bearerTypes || [];
+    const networkCaps: connection.NetCap[] = capabilities.networkCap || [];
+    const routes = (properties.routes || []) as ConnectionRouteLike[];
+    const linkAddresses = (properties.linkAddresses || []) as ConnectionLinkAddressLike[];
+    let score = 0;
+    if (networkCaps.includes(connection.NetCap.NET_CAPABILITY_INTERNET)) {
+      score += 10000;
+    }
+    if (networkCaps.includes(connection.NetCap.NET_CAPABILITY_VALIDATED)) {
+      score += 1000;
+    }
+    if (bearerTypes.includes(connection.NetBearType.BEARER_ETHERNET)) {
+      score += 400;
+    } else if (bearerTypes.includes(connection.NetBearType.BEARER_WIFI)) {
+      score += 300;
+    } else if (bearerTypes.includes(connection.NetBearType.BEARER_CELLULAR)) {
+      score += 200;
+    } else if (bearerTypes.includes(connection.NetBearType.BEARER_BLUETOOTH)) {
+      score += 100;
+    } else {
+      score += 50;
+    }
+    if (this.hasDefaultRoute(routes)) {
+      score += 20;
+    }
+    if (linkAddresses.length > 0 || routes.length > 0) {
+      score += 10;
+    }
+    return score;
+  }
+
+  private hasDefaultRoute(routes: ConnectionRouteLike[]): boolean {
+    for (let index = 0; index < routes.length; index++) {
+      if (routes[index].isDefaultRoute) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private async resolveBaseActiveInfo(): Promise<ActiveTunnelInfo> {
@@ -270,18 +415,34 @@ export class SmartAgentStrategy {
       if (!route.isDefaultRoute) {
         continue;
       }
-      const gateway = route.gateway.address;
-      if (route.gateway.family === NETWORK_FAMILY_IPV4 && gateway.length > 0) {
+      const gateway = this.extractIpv4Gateway(route);
+      if (gateway.length > 0) {
         return gateway;
       }
     }
 
     for (let index = 0; index < routes.length; index++) {
-      const route = routes[index];
-      const gateway = route.gateway.address;
-      if (route.gateway.family === NETWORK_FAMILY_IPV4 && gateway.length > 0) {
+      const gateway = this.extractIpv4Gateway(routes[index]);
+      if (gateway.length > 0) {
         return gateway;
       }
+    }
+    return '';
+  }
+
+  private extractIpv4Gateway(route: ConnectionRouteLike): string {
+    if (route.hasGateway === false || route.gateway === undefined) {
+      return '';
+    }
+    const address = this.normalizeValue(route.gateway.address || '');
+    if (address.length === 0 || address === '0.0.0.0') {
+      return '';
+    }
+    if (route.gateway.family === NETWORK_FAMILY_IPV6) {
+      return '';
+    }
+    if (route.gateway.family === NETWORK_FAMILY_IPV4 || this.isIpv4Address(address)) {
+      return address;
     }
     return '';
   }
@@ -289,7 +450,10 @@ export class SmartAgentStrategy {
   private hasLinkAddressFamily(linkAddresses: ConnectionLinkAddressLike[], family: number): boolean {
     for (let index = 0; index < linkAddresses.length; index++) {
       const linkAddress = linkAddresses[index];
-      if (linkAddress.address.family === family && linkAddress.address.address.length > 0) {
+      if (linkAddress.address === undefined) {
+        continue;
+      }
+      if (this.matchesAddressFamily(linkAddress.address, family)) {
         return true;
       }
     }
@@ -298,12 +462,57 @@ export class SmartAgentStrategy {
 
   private hasGatewayFamily(routes: ConnectionRouteLike[], family: number): boolean {
     for (let index = 0; index < routes.length; index++) {
-      const gateway = routes[index].gateway;
-      if (gateway.family === family && gateway.address.length > 0) {
+      const route = routes[index];
+      if (route.hasGateway === false || route.gateway === undefined) {
+        continue;
+      }
+      if (this.matchesAddressFamily(route.gateway, family)) {
         return true;
       }
     }
     return false;
+  }
+
+  private matchesAddressFamily(netAddress: connection.NetAddress, family: number): boolean {
+    const address = this.normalizeValue(netAddress.address || '');
+    if (address.length === 0 || address === '0.0.0.0' || address === '::') {
+      return false;
+    }
+    if (family === NETWORK_FAMILY_IPV4) {
+      if (netAddress.family === NETWORK_FAMILY_IPV6) {
+        return false;
+      }
+      return netAddress.family === NETWORK_FAMILY_IPV4 || this.isIpv4Address(address);
+    }
+    if (netAddress.family === NETWORK_FAMILY_IPV4) {
+      return false;
+    }
+    return netAddress.family === NETWORK_FAMILY_IPV6 || this.isIpv6Address(address);
+  }
+
+  private isIpv4Address(value: string): boolean {
+    if (value.indexOf(':') >= 0) {
+      return false;
+    }
+    const parts = value.split('.');
+    if (parts.length !== 4) {
+      return false;
+    }
+    for (let index = 0; index < parts.length; index++) {
+      const part = parts[index];
+      if (part.length === 0 || part.length > 3) {
+        return false;
+      }
+      const parsed = Number(part);
+      if (!Number.isInteger(parsed) || parsed < 0 || parsed > 255) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private isIpv6Address(value: string): boolean {
+    return value.indexOf(':') >= 0;
   }
 
   private findTunnelById(tunnels: TunnelConfig[], tunnelId: string): TunnelConfig | undefined {

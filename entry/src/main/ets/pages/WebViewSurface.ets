@@ -43,6 +43,17 @@ export interface WebViewSurfaceLoadErrorEvent {
   kind: string;
 }
 
+export interface WebViewSurfaceRenderNotRespondingEvent {
+  url: string;
+  pid: number;
+  isNavigationCommitTimeout: boolean;
+}
+
+export interface WebViewSurfaceRenderExitedEvent {
+  url: string;
+  reason: string;
+}
+
 export interface WebViewSurfaceFullScreenExitHandler {
   exitFullScreen(): void;
 }
@@ -115,6 +126,9 @@ export struct WebViewSurface {
   onFullScreenEnter: (event: WebViewSurfaceFullScreenEvent) => void = () => {};
   onFullScreenExit: () => void = () => {};
   onLoadError: (event: WebViewSurfaceLoadErrorEvent) => void = () => {};
+  onRenderProcessNotResponding: (event: WebViewSurfaceRenderNotRespondingEvent) => void = () => {};
+  onRenderProcessResponding: () => void = () => {};
+  onRenderExited: (event: WebViewSurfaceRenderExitedEvent) => void = () => {};
   @State private nativeRefreshing: boolean = false;
   @State private nativeRefreshSettling: boolean = false;
   private suppressRefreshSettleOffset: boolean = false;
@@ -274,10 +288,14 @@ export struct WebViewSurface {
           if (!event || !event.request.isMainFrame()) {
             return;
           }
+          const errorCode = event.error.getErrorCode();
+          if (errorCode === -3) {
+            return;
+          }
           this.onLoadError({
             url: event.request.getRequestUrl(),
             isMainFrame: true,
-            code: event.error.getErrorCode(),
+            code: errorCode,
             message: event.error.getErrorInfo(),
             kind: 'network'
           });
@@ -299,14 +317,26 @@ export struct WebViewSurface {
           });
         })
         .onRenderProcessNotResponding((event) => {
-          this.onLoadError({
+          const pid = event ? (event.pid ?? 0) : 0;
+          const isNavigationCommitTimeout = event ?
+            event.reason === RenderProcessNotRespondingReason.NAVIGATION_COMMIT_TIMEOUT : false;
+          const payload: WebViewSurfaceRenderNotRespondingEvent = {
             url: this.currentUrl(),
-            isMainFrame: true,
-            code: 0,
-            message: event ? ('render process not responding pid=' + String(event.pid ?? 0)) :
-              'render process not responding',
-            kind: 'render-process'
-          });
+            pid: pid,
+            isNavigationCommitTimeout: isNavigationCommitTimeout
+          };
+          this.onRenderProcessNotResponding(payload);
+        })
+        .onRenderProcessResponding(() => {
+          this.onRenderProcessResponding();
+        })
+        .onRenderExited((event) => {
+          const reason = event ? String(event.renderExitReason) : '';
+          const payload: WebViewSurfaceRenderExitedEvent = {
+            url: this.currentUrl(),
+            reason: reason
+          };
+          this.onRenderExited(payload);
         })
         .onLoadIntercept((event) => {
           if (!event || !event.data || !event.data.isMainFrame()) {
@@ -477,6 +507,9 @@ export struct WebViewSurface {
             }
           })
           .onRenderProcessNotResponding(() => {
+            this.popupLoading = false;
+          })
+          .onRenderExited(() => {
             this.popupLoading = false;
           })
           .onWindowExit(() => {
